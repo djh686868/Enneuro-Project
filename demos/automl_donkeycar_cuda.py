@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "code"))
 from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
 from eneuro.agent.donkeycar_executor import DonkeyCarSteeringExecutor
-from eneuro.agent.search import SEARCH_STRATEGIES
+from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
 
 
@@ -25,6 +25,8 @@ def main() -> int:
                         help="搜索时间预算（分钟），默认 %(default)s")
     parser.add_argument("--trials", type=int, help="可选的试验数上限，默认仅按时间停止")
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES, default="random", help="搜索策略，默认随机搜索")
+    parser.add_argument("--gp-kernel", choices=GP_KERNELS, default=DEFAULT_GP_KERNEL,
+                        help="贝叶斯优化使用的 GP 核，默认 %(default)s")
     parser.add_argument("--epochs", type=int, default=10,
                         help="每个候选配置的训练轮数，默认 %(default)s")
     parser.add_argument("--refit-epochs", type=int, default=30,
@@ -48,7 +50,10 @@ def main() -> int:
         parser.error("--trials 必须是正整数")
     if args.max_samples is not None and args.max_samples < 1:
         parser.error("--max-samples 必须是正整数")
+    return run(args)
 
+
+def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
     executor = DonkeyCarSteeringExecutor(
         args.data_dir, device="cuda", backend="cupy", device_id=args.device_id, seed=args.seed,
         epochs=args.epochs, refit_epochs=args.refit_epochs, image_size=(args.image_width, args.image_height),
@@ -66,9 +71,12 @@ def main() -> int:
 
     space = SearchSpace(lr=(1e-4, 3e-3), batch_size=(16, 32), optimizer=("adam", "sgd"))
     return run_timed_search(
-        executor, space, budget_s=budget_s, trials=args.trials, seed=args.seed, output=args.output,
+        executor, space, budget_s=args.budget_minutes * 60, trials=args.trials, seed=args.seed, output=args.output,
         strategy=args.strategy,
+        gp_kernel=args.gp_kernel,
         profiling=profiling_from_args(args),
+        pruner=getattr(args, "pruner", "none"),
+        record_progress=record_progress,
         protocol={
             "task": "donkeycar_steering", "data": str(executor.data_dir),
             "model": "ResNet18Regressor", "device": device_name, "device_id": args.device_id,

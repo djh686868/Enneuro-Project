@@ -1,6 +1,6 @@
 from pathlib import Path
 from ..utils import StateDict
-from ..nn.module import Module
+from ..nn.module import Layer, Module, Sequential
 from ..nn.optim import Optimizer
 from ..ao import GraphExecutor
 from ..base import Tensor
@@ -11,6 +11,10 @@ import os
 import pickle
 
 import numpy as np
+from .architecture import build_model, from_torch_structure
+from .model_archive import read_archive, save_archive
+from .model_state import load_model_state_dict, state_entries
+from . import pretrained
 
 try:
     import cupy as cp
@@ -21,6 +25,24 @@ except Exception:  # pragma: no cover
 def _config_path(weights_path: Path) -> Path:
     """foo.json → foo.config.json"""
     return weights_path.with_name(weights_path.stem + '.config.json')
+
+
+def _legacy_weights(payload):
+    params = payload.get("model_state", payload).get("params")
+    if not isinstance(params, dict):
+        raise ValueError("Expected EnNeuro JSON model parameters")
+    return {key: entry["data"] for key, entry in params.items()}
+
+
+def _model_file_type(path):
+    suffix = path.suffix.lower()
+    if suffix in pretrained.WEIGHT_EXTENSIONS | {".npz"}:
+        # Older Serializer.save wrote JSON irrespective of the filename.
+        with path.open("rb") as handle:
+            prefix = handle.read(16).lstrip()
+            if prefix.startswith(b"{") and prefix[1:].lstrip().startswith(b'"'):
+                return ".json"
+    return suffix
 
 
 def _auto_model_config(model: Module) -> dict | None:
@@ -54,36 +76,128 @@ def _auto_model_config(model: Module) -> dict | None:
 
 
 class Serializer:
-    """
-    统一 JSON 格式（与 Web 端保存/加载完全一致）。
+    """Model packages (.npz), external weights, and legacy Web JSON/checkpoints."""
 
-    权重文件  foo.json        —— model_type + model_state（+ 可选 model_config/model_id）
-    配置文件  foo.config.json —— model_type + model_config  （单独保存，供 Web 端导入架构）
+    @staticmethod
+    def from_pytorch(source):
+        """Convert an instantiated PyTorch CNN into a trainable EnNeuro model.
 
-    Web 端格式
-    ──────────
-    {
-        "model_id":     "d06cc8b9",
-        "model_type":   "ResNet18",
-        "model_config": {"type": "ResNet18", "params": {"in_channels": 3, "num_classes": 10}},
-        "model_state":  { ... }
-    }
-    """
+        Sequential and leaf modules are translated directly. For custom modules
+        the supported static, single-input operations in their FX trace are used.
+        """
+        import torch.nn as torch_nn
+        if not isinstance(source, torch_nn.Module):
+            raise TypeError("Expected an instantiated torch.nn.Module")
+        if type(source).__module__.startswith("torch.nn.modules."):
+            model, key_map = from_torch_structure(source)
+        else:
+            from .torch_graph import from_torch_graph
+            model, key_map = from_torch_graph(source)
+        if not isinstance(model, Layer):
+            model = Sequential(model)
+        pretrained.load_weights(model, source.state_dict(), key_map=key_map)
+        return model
+
+    @staticmethod
+    def from_keras(source):
+        """Import a built Keras Sequential dense network and its trained weights."""
+        from .keras_import import from_keras
+        return from_keras(source)
+
+    @staticmethod
+    def load_weights(model, source, *, strict=True, key_map=None, layout=None):
+        """Load matching weights into an existing target. Return a LoadReport.
+
+        Paths select the file format. A plain mapping defaults to PyTorch names
+        and layout. Pass layout='keras' or 'native' for those conventions.
+        key_map maps source names to target slash paths (or None to ignore).
+        """
+        if isinstance(source, (str, os.PathLike)):
+            path = Path(source)
+            suffix = _model_file_type(path)
+            if suffix == ".npz":
+                _, source = read_archive(path)
+                layout = layout or "native"
+                if layout == "native" and key_map is None:
+                    return load_model_state_dict(model, source, strict=strict, _owned_arrays=True)
+            elif suffix == ".json":
+                with path.open(encoding="utf-8") as handle:
+                    data = json.load(handle)
+                source = _legacy_weights(data)
+                layout = layout or "native"
+        return pretrained.load_weights(model, source, strict=strict, key_map=key_map,
+                                       layout=layout or "pytorch")
+
+    @staticmethod
+    def load_model(path, *, model_config=None, model_factory=None, device="cpu",
+                   layout=None, key_map=None):
+        """Reconstruct a model and load all weights. A factory takes no arguments.
+
+        Native packages embed supported architectures. For a weights-only file
+        or custom forward, supply a config (dict or JSON path) or a local factory.
+        layout and key_map apply to external weight files.
+        """
+        path = Path(path)
+        suffix = _model_file_type(path)
+        manifest = {}
+        source = path
+        if suffix in {".npz", ".json"} and (layout is not None or key_map is not None):
+            raise ValueError("Use load_weights to remap an EnNeuro package into an existing model")
+        if suffix == ".npz":
+            manifest, source = read_archive(path)
+        elif suffix == ".json":
+            with path.open(encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            source = _legacy_weights(manifest)
+            if model_config is None and model_factory is None and not manifest.get("model_config"):
+                sidecar = _config_path(path)
+                if sidecar.is_file():
+                    with sidecar.open(encoding="utf-8") as handle:
+                        model_config = json.load(handle).get("model_config")
+        if model_factory is not None:
+            model = model_factory()
+        else:
+            config = model_config if model_config is not None else manifest.get("model_config")
+            if config is None:
+                raise ValueError("No reconstructible architecture. Supply model_config or model_factory.")
+            if isinstance(config, (str, os.PathLike)):
+                with open(config, encoding="utf-8") as handle:
+                    config = json.load(handle)
+                config = config.get("model_config", config)
+            model = build_model(config, defer_weights=True)
+        if not isinstance(model, Layer):
+            raise TypeError("Expected an EnNeuro Layer as the model root")
+        model.to(device)
+        if suffix == ".npz":
+            load_model_state_dict(model, source, preserve_dtype=True, _owned_arrays=True)
+            frozen = set(manifest["frozen"])
+            for key, entry in state_entries(model).items():
+                entry.parameter.requires_grad = key not in frozen
+        elif suffix == ".json":
+            load_model_state_dict(model, source)
+            saved = manifest.get("model_state", manifest)["params"]
+            for key, entry in state_entries(model).items():
+                if "requires_grad" in saved[key]:
+                    entry.parameter.requires_grad = saved[key]["requires_grad"]
+        else:
+            Serializer.load_weights(model, source, layout=layout, key_map=key_map)
+        return model
 
     @staticmethod
     def save(state: StateDict,
              path: str | Path,
              model_config: dict = None,
              model_id: str = None) -> None:
-        """保存 Module、Optimizer 或 GraphExecutor 的 JSON 状态。
-
-        Module 继续使用当前分支的 Web 兼容格式，并可额外生成独立的
-        ``*.config.json``；Optimizer 和 GraphExecutor 使用上游约定的
-        ``optim_state``/``graph_executor_state`` 包装，因而可以直接被
-        ``Serializer.load`` 恢复。
-        """
+        """Save .npz model packages, external weight files, or legacy JSON state."""
         path = Path(path)
 
+        if isinstance(state, Layer):
+            if path.suffix.lower() == ".npz":
+                return save_archive(state, path, model_config, model_id)
+            if path.suffix.lower() in pretrained.WEIGHT_EXTENSIONS:
+                if model_config is not None or model_id is not None:
+                    raise ValueError("Use .npz to include model configuration or model ID")
+                return pretrained.save_weights(state, path)
         if isinstance(state, Module):
             data = {
                 "model_type": type(state).__name__,
@@ -120,7 +234,16 @@ class Serializer:
 
     @staticmethod
     def load(state: StateDict, path: str | Path) -> None:
-        """恢复 JSON 状态，兼容模型、优化器和 GraphExecutor 文件。"""
+        """Load a model's weights or restore legacy JSON state in place."""
+        if isinstance(state, Layer):
+            suffix = _model_file_type(Path(path))
+            if suffix == ".npz":
+                _, source = read_archive(path)
+                load_model_state_dict(state, source, _owned_arrays=True)
+                return
+            if suffix in pretrained.WEIGHT_EXTENSIONS:
+                pretrained.load_weights(state, path)
+                return
         with open(path, 'r', encoding='utf-8') as f:
             loaded = json.load(f)
         data = dict(loaded)

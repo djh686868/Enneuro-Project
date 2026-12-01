@@ -16,12 +16,12 @@ sys.path.insert(0, str(ROOT / "code"))
 from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
 from eneuro.agent.mnist_cuda_executor import CudaMNISTExecutor
-from eneuro.agent.search import SEARCH_STRATEGIES
+from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
 from train_mnist_three_way import load_mnist
 
 
-def run(args) -> int:
+def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
     budget_s = args.budget_minutes * 60
     if not isfinite(budget_s) or budget_s <= 0:
         raise ValueError("--budget-minutes 必须是正数")
@@ -52,7 +52,10 @@ def run(args) -> int:
     return run_timed_search(
         executor, space, budget_s=budget_s, trials=args.trials, seed=args.seed, output=args.output,
         strategy=getattr(args, "strategy", "random"),
+        gp_kernel=getattr(args, "gp_kernel", DEFAULT_GP_KERNEL),
+        pruner=getattr(args, "pruner", "none"),
         profiling=profiling_from_args(args),
+        record_progress=record_progress,
         protocol={
             "data": str(args.data.resolve()), "model": "EnNeuro LeNet", "device": executor.device_name,
             "device_id": args.device_id, "backend": executor.backend, "epochs": args.epochs,
@@ -73,6 +76,10 @@ def main() -> int:
     parser.add_argument("--budget-minutes", type=float, default=20, help="搜索墙钟预算，默认 20 分钟")
     parser.add_argument("--trials", type=int, help="可选的试验数上限")
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES, default="random", help="搜索策略，默认随机搜索")
+    parser.add_argument("--gp-kernel", choices=GP_KERNELS, default=DEFAULT_GP_KERNEL,
+                        help="贝叶斯优化使用的 GP 核，默认 %(default)s")
+    parser.add_argument("--pruner", choices=("none", "median"), default="none",
+                        help="试验剪枝策略，默认关闭")
     parser.add_argument("--epochs", type=int, default=2, help="每个候选配置训练的 epoch 数")
     parser.add_argument("--train-samples", type=int, default=55000)
     parser.add_argument("--val-samples", type=int, default=5000)

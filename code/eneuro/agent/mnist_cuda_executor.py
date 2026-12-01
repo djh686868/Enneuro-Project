@@ -19,9 +19,13 @@ from .protocol import TrialResult
 class _SearchDeadline(TimeoutError):
     """训练或验证已到达本次搜索的截止时间。"""
 
+    epochs_completed: int = 0
+
 
 class _NonFiniteTrial(ValueError):
     """候选配置的训练损失或预测包含非有限值。"""
+
+    epochs_completed: int = 0
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -63,23 +67,36 @@ class CudaMNISTExecutor:
         self._test = (x_test, y_test)
 
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
-                on_epoch: Callable[[int, float, float], None] | None = None) -> TrialResult:
-        """使用验证错误率评分。超时的部分训练不产生可参与选择的分数。"""
+                on_epoch: Callable[[int, float, float], None] | None = None,
+                report_progress: Callable[[int, float], bool] | None = None) -> TrialResult:
+        """用验证错误率评分，并在完整验证后检查搜索是否要剪枝。"""
         try:
             _, _, losses, accuracies = self._fit(
                 config, self._train, validation=self._validation, deadline=deadline, on_epoch=on_epoch,
+                report_progress=report_progress,
             )
         except _SearchDeadline as exc:
-            return TrialResult(float("inf"), status="timed_out", error=str(exc))
+            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
+                               status="timed_out", error=str(exc))
         except _NonFiniteTrial as exc:
-            return TrialResult(float("inf"), status="failed", error=str(exc))
+            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
+                               status="failed", error=str(exc))
 
         accuracy = accuracies[-1]
-        return TrialResult(1.0 - accuracy, {
+        metrics = {
             "accuracy": accuracy, "error_rate": 1.0 - accuracy,
             "train_loss": losses[-1], "epoch_train_loss": losses,
-            "epoch_val_accuracy": accuracies,
-        })
+            "epoch_val_accuracy": accuracies, "epochs_completed": len(losses),
+        }
+        if len(losses) < self.epochs:
+            return TrialResult(float("inf"), metrics, status="pruned")
+        return TrialResult(1.0 - accuracy, metrics)
+
+    def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
+                              deadline: float | None = None,
+                              on_epoch: Callable[[int, float, float], None] | None = None) -> TrialResult:
+        """把每轮验证错误率交给搜索器，并接收该轮的剪枝决定。"""
+        return self.execute(config, deadline=deadline, on_epoch=on_epoch, report_progress=report_progress)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
@@ -110,11 +127,12 @@ class CudaMNISTExecutor:
         return {
             "test_accuracy": accuracy, "test_error_rate": 1.0 - accuracy,
             "train_loss": losses[-1], "epoch_train_loss": losses,
+            "epochs_completed": len(losses),
             "train_samples": len(development[0]), "test_samples": len(images),
             "checkpoint": str(checkpoint) if checkpoint is not None else None,
         }
 
-    def _fit(self, config, data, *, validation=None, deadline=None, on_epoch=None):
+    def _fit(self, config, data, *, validation=None, deadline=None, on_epoch=None, report_progress=None):
         cp = self._cp
         from eneuro.base import Config, Tensor
         from eneuro.base.cuda import dispatch
@@ -132,6 +150,7 @@ class CudaMNISTExecutor:
         profile = current_profile()
         batch_every = profile.config.batch_every if profile is not None else 0
         previous = dispatch.get_backend()
+        losses, accuracies = [], []
         try:
             dispatch.set_backend(self.backend)
             with cp.cuda.Device(self.device_id):
@@ -153,7 +172,6 @@ class CudaMNISTExecutor:
                 optimizer = optimizer_class([params[name] for name in sorted(params)], lr=lr)
                 rng = np.random.default_rng(self.seed)
                 images, labels = data
-                losses, accuracies = [], []
                 for epoch in range(1, self.epochs + 1):
                     _check_deadline(deadline)
                     order = cp.asarray(rng.permutation(len(images)))
@@ -190,8 +208,16 @@ class CudaMNISTExecutor:
                     _check_deadline(deadline)
                     if on_epoch is not None:
                         on_epoch(epoch, losses[-1], accuracy)
+                    if report_progress is not None and accuracy is not None:
+                        _check_deadline(deadline)
+                        should_prune = report_progress(epoch, 1.0 - accuracy)
+                        if should_prune and epoch < self.epochs:
+                            break
                 _check_deadline(deadline)
                 return model, optimizer, losses, accuracies
+        except (_SearchDeadline, _NonFiniteTrial) as exc:
+            exc.epochs_completed = len(losses)
+            raise
         finally:
             dispatch.set_backend(previous)
 
