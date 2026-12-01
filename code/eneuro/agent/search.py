@@ -8,14 +8,23 @@ from copy import copy
 from itertools import count
 import json
 from math import erfc, isfinite, log10, pi, sqrt
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from ..profiling import current_profile
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
 from .logger import EventLogger
-from .protocol import Executor, SearchResult, SearchSpace, TrialResult
+from .protocol import Executor, ProgressExecutor, SearchResult, SearchSpace, TrialResult
+from .pruner import MedianPruner, pruning_epochs, resolve_pruner
+
+GP_KERNELS = ("rbf", "matern12", "matern32", "matern52")
+DEFAULT_GP_KERNEL = "matern52"
+
+
+def _validate_gp_kernel(gp_kernel: str) -> None:
+    if gp_kernel not in GP_KERNELS:
+        raise ValueError(f"unknown GP kernel {gp_kernel!r}, choose from {', '.join(GP_KERNELS)}")
 
 
 class _SequentialSearch:
@@ -23,12 +32,16 @@ class _SequentialSearch:
     def __init__(self, executor: Executor | Callable[[Mapping[str, Any]], Any],
                  search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
                  seed: int = 0, logger: EventLogger | None = None,
-                 profiling: Profiling = None):
+                 profiling: Profiling = None, pruner: str | MedianPruner = "none",
+                 record_progress: bool = False):
         # trial 数必须为正，避免得到没有任何结果的空报告。
         if n_trials is not None and n_trials < 1:
             raise ValueError("n_trials must be positive")
         # executor 可以是实现 execute() 的对象，也可以是普通可调用函数。
         self.executor = executor
+        self.pruner = resolve_pruner(pruner)
+        self._record_progress = record_progress or self.pruner is not None
+        self._max_epochs = pruning_epochs(executor) if self._record_progress else 0
         self.search_space = search_space or SearchSpace()
         self.n_trials = None if n_trials is None else int(n_trials)
         self.seed = int(seed)
@@ -48,6 +61,9 @@ class _SequentialSearch:
         """发布试验数和当前最优目标，完整反馈保存在 self.trials。"""
         tid = self._current_trial + 1 if trial_id is None else int(trial_id)
         observation = {"completed_trials": len(self.trials), "best_objective": self._best_value()}
+        if self.pruner is not None:
+            observation["attempted_trials"] = len(self.trials)
+            observation["completed_trials"] = len(self._successful_trials())
         self.logger.emit("observe", tid, **observation)
         return observation
 
@@ -104,19 +120,68 @@ class _SequentialSearch:
         """
         config = dict(config or self._current_config or {})
         tid = self._current_trial if trial_id is None else int(trial_id)
+        curve: dict[str, float] = {}
+        decision = None
+        last_epoch = 0
+        progress_error = None
+        completed_curves = []
+        if self.pruner is not None:
+            completed_curves = [
+                trial["result"].get("intermediate_values") or {} for trial in self._successful_trials()
+            ]
+
+        def report_progress(epoch: int, objective: float) -> bool:
+            nonlocal decision, last_epoch, progress_error
+            if decision is not None or progress_error is not None:
+                raise ValueError("executor reported progress after a stop decision")
+            if type(epoch) is not int or not last_epoch < epoch <= self._max_epochs:
+                raise ValueError("reported epochs must increase and lie within the trial budget")
+            last_epoch = epoch
+            score = float(objective)
+            if not isfinite(score):
+                progress_error = f"epoch {epoch} validation objective is not finite"
+                return True
+            curve[str(epoch)] = score
+            self.logger.emit("epoch_end", tid, epoch=epoch, objective=score)
+            if self.pruner is not None:
+                decision = self.pruner.evaluate(epoch, self._max_epochs, curve, completed_curves)
+            return decision is not None
+
         with self._profile_scope() as profile:
             profile_start = profile.offset_ns if profile is not None else None
             try:
                 with profile_phase(profile, "automl.trial", trial_id=tid, seed=self.seed,
                                    searcher=type(self).__name__, config=config):
-                    raw = self.executor.execute(config) if hasattr(self.executor, "execute") else self.executor(config)
+                    if self._record_progress:
+                        raw = cast(ProgressExecutor, self.executor).execute_with_progress(config, report_progress)
+                    else:
+                        raw = self.executor.execute(config) if hasattr(self.executor, "execute") else self.executor(config)
                     result = raw if isinstance(raw, TrialResult) else TrialResult(float(raw["objective"]), dict(raw))
+                    if self._record_progress:
+                        if progress_error is not None:
+                            if result.status == "timed_out":
+                                result = TrialResult(float("inf"), status="timed_out", error=result.error)
+                            else:
+                                result = TrialResult(float("inf"), status="failed", error=progress_error)
+                        elif result.status == "completed" and (decision is not None or last_epoch != self._max_epochs):
+                            raise ValueError("completed trial did not finish the reported epoch budget")
+                        elif result.status == "pruned" and decision is None:
+                            raise ValueError("executor returned pruned without a pruning decision")
                     if result.status == "completed" and not isfinite(result.objective):
                         raise ValueError("trial objective must be finite")
             except Exception as exc:  # 失败也必须可观测，并继续搜索。
                 result = TrialResult(float("inf"), status="failed", error=f"{type(exc).__name__}: {exc}")
-            if profile is not None:
+            if profile is not None or self._record_progress:
                 result = copy(result)
+            if self._record_progress:
+                result.metrics = dict(result.metrics)
+                result.metrics.setdefault("epochs_completed", last_epoch)
+                result.intermediate_values = curve
+                result.pruning = decision if result.status == "pruned" else None
+                if result.pruning is not None:
+                    result.objective = float("inf")
+                    self.logger.emit("trial_pruned", tid, **result.pruning)
+            if profile is not None:
                 result.profiling = profile_window(profile, profile_start)
                 profile.mark("automl.trial.result", trial_id=tid, seed=self.seed,
                              searcher=type(self).__name__, status=result.status)
@@ -141,6 +206,8 @@ class _SequentialSearch:
         trial_ids = count() if self.n_trials is None else range(self.n_trials)
         with self._profile_scope() as profile:
             self._profile_report = profile_reference(profile, completed=False) if profile is not None else None
+            if self.pruner is not None:
+                self.logger.emit("pruner_config", max_epochs=self._max_epochs, **self.pruner.to_dict())
             for trial_id in trial_ids:
                 if should_stop is not None and should_stop():
                     break
@@ -156,7 +223,8 @@ class _SequentialSearch:
         best = min(self._successful_trials(), key=_objective, default=None)
         best_result = TrialResult(**best["result"]) if best else None
         return SearchResult(self.trials, list(self.logger.events), best["config"] if best else None,
-                            best_result, self.seed, profiling=self._profile_report)
+                            best_result, self.seed, profiling=self._profile_report,
+                            pruner=self.pruner.to_dict() if self.pruner is not None else None)
 
     def _best_value(self) -> float | None:
         """读取当前成功 trial 中的最小目标值。"""
@@ -244,6 +312,16 @@ class EvolutionarySearch(_SequentialSearch):
 class BayesianOptimizationSearch(_SequentialSearch):
     """以高斯过程估计目标值，用期望改进选择下一组超参数。"""
 
+    def __init__(self, executor: Executor | Callable[[Mapping[str, Any]], Any],
+                 search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
+                 seed: int = 0, logger: EventLogger | None = None,
+                 profiling: Profiling = None, pruner: str | MedianPruner = "none",
+                 gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False):
+        _validate_gp_kernel(gp_kernel)
+        super().__init__(executor, search_space, n_trials=n_trials, seed=seed,
+                         logger=logger, profiling=profiling, pruner=pruner, record_progress=record_progress)
+        self.gp_kernel = gp_kernel
+
     def _encode(self, configs: list[dict[str, Any]]) -> np.ndarray:
         lo, hi = map(log10, self.search_space.lr)
         span = hi - lo or 1.0
@@ -256,11 +334,19 @@ class BayesianOptimizationSearch(_SequentialSearch):
             for config in configs
         ], dtype=float)
 
-    @staticmethod
-    def _kernel(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-        # 学习率已缩放到 [0, 1]，离散变量在独热编码空间中比较。
-        distances = np.sum((left[:, None, :] - right[None, :, :]) ** 2, axis=2)
-        return np.exp(-distances)
+    def _kernel(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        squared_distances = np.sum((left[:, None, :] - right[None, :, :]) ** 2, axis=2)
+        if self.gp_kernel == "rbf":
+            return np.exp(-squared_distances)
+
+        # Matérn 各核沿用 RBF 隐含的长度尺度 ℓ = 1/√2。
+        if self.gp_kernel == "matern12":
+            return np.exp(-np.sqrt(2.0 * squared_distances))
+        if self.gp_kernel == "matern32":
+            distance = np.sqrt(6.0 * squared_distances)
+            return (1.0 + distance) * np.exp(-distance)
+        distance = np.sqrt(10.0 * squared_distances)
+        return (1.0 + distance + distance**2 / 3.0) * np.exp(-distance)
 
     def _next_config(self) -> dict[str, Any]:
         successful = self._successful_trials()
@@ -293,6 +379,7 @@ class BayesianOptimizationSearch(_SequentialSearch):
             return self._random_config()
 
         mean = weights @ projection
+        # 支持的核均使用单位幅度，候选点的先验方差 k(x, x) 为 1。
         variance = 1.0 - np.sum(projection ** 2, axis=0)
         deviation = np.sqrt(np.maximum(variance, 1e-12))
         improvement = values.min() - mean
@@ -315,12 +402,16 @@ SEARCH_STRATEGIES = tuple(_SEARCHERS)
 def create_search(strategy: str, executor: Executor | Callable[[Mapping[str, Any]], Any],
                   search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
                   seed: int = 0, logger: EventLogger | None = None,
-                  profiling: Profiling = None) -> _SequentialSearch:
+                  profiling: Profiling = None, pruner: str | MedianPruner = "none",
+                  gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False) -> _SequentialSearch:
     """通过公开策略 ID 创建搜索器，共用同一个训练执行器接口。"""
     if strategy not in _SEARCHERS:
         raise ValueError(f"unknown search strategy {strategy!r}; choose from {', '.join(SEARCH_STRATEGIES)}")
-    return _SEARCHERS[strategy](executor, search_space, n_trials=n_trials, seed=seed,
-                                logger=logger, profiling=profiling)
+    searcher = _SEARCHERS[strategy]
+    kernel_options = {"gp_kernel": gp_kernel} if searcher is BayesianOptimizationSearch else {}
+    return searcher(executor, search_space, n_trials=n_trials, seed=seed,
+                    logger=logger, profiling=profiling, pruner=pruner,
+                    record_progress=record_progress, **kernel_options)
 
 
 # 兼容更直观的调用命名；它们与核心实现完全相同。

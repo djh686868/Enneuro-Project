@@ -25,6 +25,8 @@ class Layer:
     def __setattr__(self, name, value):
         if isinstance(value, (Parameter, Layer)):
             self._params.add(name)
+        elif name in self.__dict__.get('_params', ()):
+            self._params.discard(name)
         super().__setattr__(name, value)
 
     def __call__(self, *inputs):
@@ -550,6 +552,14 @@ class Sequential(Module):
         for i, layer in enumerate(layers):
             setattr(self, 'l' + str(i), layer)
             self.layers.append(layer)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        # Replacing lN during fine-tuning must change the executed layer too.
+        if name.startswith('l') and name[1:].isdecimal():
+            index = int(name[1:])
+            if name == f'l{index}' and index < len(self.__dict__.get('layers', ())):
+                self.layers[index] = value
 
     def forward(self, inputs):
         inputs = inputs.to(self.device)

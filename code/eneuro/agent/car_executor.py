@@ -47,11 +47,11 @@ def _as_numpy(value: Any) -> np.ndarray:
 
 
 class _SearchDeadline(TimeoutError):
-    pass
+    epochs_completed: int = 0
 
 
 class _NonFiniteTrial(ValueError):
-    pass
+    epochs_completed: int = 0
 
 
 def preprocess_camera_image(encoded_image: bytes, image_size: tuple[int, int]) -> np.ndarray:
@@ -351,7 +351,8 @@ class CarBehavioralCloningExecutor:
         return self._normalized_targets[1]
 
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
-                on_epoch: Callable[[int, float, float | None], None] | None = None) -> TrialResult:
+                on_epoch: Callable[[int, float, float | None], None] | None = None,
+                report_progress: Callable[[int, float], bool] | None = None) -> TrialResult:
         """执行车辆回归试验，超时或发散的结果不参与排名。"""
         try:
             _check_deadline(deadline)
@@ -359,18 +360,29 @@ class CarBehavioralCloningExecutor:
             with self._device_scope():
                 metrics = self._fit_and_score(
                     config, train, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
+                    report_progress=report_progress,
                 )
+            if metrics["epochs_completed"] < self.epochs:
+                return TrialResult(float("inf"), metrics, status="pruned")
             return TrialResult(metrics["val_mse"], metrics)
         except _SearchDeadline as exc:
-            return TrialResult(float("inf"), status="timed_out", error=str(exc))
+            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
+                               status="timed_out", error=str(exc))
         except _NonFiniteTrial as exc:
-            return TrialResult(float("inf"), status="failed", error=str(exc))
+            return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
+                               status="failed", error=str(exc))
         except Exception as exc:
             if deadline is not None:
                 # 限时脚本遇到设备或数据错误时结束运行，避免不断重复失败。
                 raise
             return TrialResult(float("inf"), status="failed",
                                error=f"{type(exc).__name__}: {exc}")
+
+    def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
+                              deadline: float | None = None,
+                              on_epoch: Callable[[int, float, float | None], None] | None = None) -> TrialResult:
+        """在每轮结束时上报完整验证集的 MSE，并在下一轮开始前处理剪枝。"""
+        return self.execute(config, deadline=deadline, on_epoch=on_epoch, report_progress=report_progress)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
@@ -384,7 +396,8 @@ class CarBehavioralCloningExecutor:
 
     def _fit_and_score(self, config: Mapping[str, Any], train_indices: list[int],
                        score_indices: list[int], split: str, *, epochs: int, deadline: float | None = None,
-                       on_epoch=None, checkpoint: str | Path | None = None) -> dict[str, Any]:
+                       on_epoch=None, checkpoint: str | Path | None = None,
+                       report_progress: Callable[[int, float], bool] | None = None) -> dict[str, Any]:
         from eneuro.base import Config, as_Tensor
         from eneuro.data import DataLoader
         from eneuro.nn.loss import meanSquaredError
@@ -438,41 +451,62 @@ class CarBehavioralCloningExecutor:
 
         trainer = Trainer(model, meanSquaredError, optimizer,
                           on_batch_end=check_training_batch if deadline is not None else None)
-        epochs = max(1, epochs)
-        train_mse_by_epoch = []
-        for epoch in range(epochs):
-            _check_deadline(deadline)
-            trainer._epoch = epoch
-            train_mse, _ = trainer._one_step(train_loader, batch_size=batch_size,
-                                             training=True, verbose=False, device=self.device)
-            # 框架的 MSE 按样本数归约，这里再按标签数平均供日志比较。
-            train_mse = float(train_mse) / len(self.target_names)
-            if not isfinite(train_mse):
-                raise _NonFiniteTrial("车辆训练损失出现非有限值")
-            # 保留逐轮训练损失，便于回看重训后段是否仍在下降。
-            train_mse_by_epoch.append(train_mse)
-            if on_epoch is not None and (split == "test" or epoch + 1 < epochs):
-                on_epoch(epoch + 1, train_mse, None)
         profile = current_profile()
         scoring_phase = "validation" if split == "val" else "automl.test"
         cuda = self.device in {"cuda", "gpu"}
-        with profile.span(scoring_phase, cuda=cuda) if profile is not None else nullcontext():
-            mse, mae, per_target = self._evaluate(
-                model, score_loader, meanSquaredError, self.device, Config,
-                deadline=deadline, normalization=normalization,
-            )
-        if profile is not None and split == "val":
-            profile.count("validation_samples", len(score_ds))
-        if not isfinite(mse) or not isfinite(mae):
-            raise _NonFiniteTrial("车辆评估指标出现非有限值")
-        if on_epoch is not None and split == "val":
-            on_epoch(epochs, train_mse, mse)
-        _check_deadline(deadline)
+
+        def score():
+            with profile.span(scoring_phase, cuda=cuda) if profile is not None else nullcontext():
+                mse, mae, per_target = self._evaluate(
+                    model, score_loader, meanSquaredError, self.device, Config,
+                    deadline=deadline, normalization=normalization,
+                )
+            if profile is not None and split == "val":
+                profile.count("validation_samples", len(score_ds))
+            if not isfinite(mse) or not isfinite(mae):
+                raise _NonFiniteTrial("车辆评估指标出现非有限值")
+            return mse, mae, per_target
+
+        epochs = max(1, epochs)
+        epochs_completed = 0
+        train_mse_by_epoch = []
+        scores = None
+        try:
+            for epoch in range(1, epochs + 1):
+                _check_deadline(deadline)
+                trainer._epoch = epoch - 1
+                train_mse, _ = trainer._one_step(train_loader, batch_size=batch_size,
+                                                 training=True, verbose=False, device=self.device)
+                epochs_completed = epoch
+                # 框架的 MSE 按样本数归约，这里再按标签数平均供日志比较。
+                train_mse = float(train_mse) / len(self.target_names)
+                if not isfinite(train_mse):
+                    raise _NonFiniteTrial("车辆训练损失出现非有限值")
+                train_mse_by_epoch.append(train_mse)
+                if report_progress is not None:
+                    scores = score()
+                    if on_epoch is not None:
+                        on_epoch(epoch, train_mse, scores[0])
+                    _check_deadline(deadline)
+                    if report_progress(epoch, scores[0]) and epoch < epochs:
+                        break
+                elif on_epoch is not None and (split == "test" or epoch < epochs):
+                    on_epoch(epoch, train_mse, None)
+            if scores is None:
+                scores = score()
+                if on_epoch is not None and split == "val":
+                    on_epoch(epochs, train_mse, scores[0])
+            _check_deadline(deadline)
+        except (_SearchDeadline, _NonFiniteTrial) as exc:
+            exc.epochs_completed = epochs_completed
+            raise
+        mse, mae, per_target = scores
 
         metrics = {
             "train_mse": train_mse,
             "train_mse_by_epoch": train_mse_by_epoch,
             "epochs": epochs,
+            "epochs_completed": epochs_completed,
             f"{split}_mse": mse,
             f"{split}_mae": mae,
             "samples": len(rows),

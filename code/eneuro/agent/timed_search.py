@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from math import isfinite
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TextIO
 
 from ..profiling import ProfileSession
@@ -14,7 +17,8 @@ from ._profiling import Profiling, profile_phase, profile_reference, profile_run
 from .evaluation import _search_method, plot_anytime
 from .logger import EventLogger
 from .protocol import AgentEvent, SearchSpace, TrialResult
-from .search import create_search
+from .pruner import MedianPruner, pruning_epochs, resolve_pruner
+from .search import DEFAULT_GP_KERNEL, _validate_gp_kernel, create_search
 
 
 class _ConsoleLogger(EventLogger):
@@ -43,6 +47,11 @@ class _ConsoleLogger(EventLogger):
                 best = self.format_validation(payload["best_objective"])
                 print(f"[试验 {trial_id + 1}] 完成 | 验证{score} | 历史最佳{best} | "
                       f"搜索已用 {elapsed:.1f}s", flush=True)
+            elif result.get("pruning") is not None:
+                decision = result["pruning"]
+                print(f"[试验 {trial_id + 1}] 剪枝 | epoch {decision['epoch']} "
+                      f"| 最佳目标 {decision['best_objective']:.6g} | 同轮中位数 {decision['median']:.6g}",
+                      flush=True)
             else:
                 print(f"[试验 {trial_id + 1}] {result['status']} | {result['error']}", flush=True)
         return record
@@ -86,13 +95,18 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
                      format_validation: Callable[[float], str],
                      format_epoch_validation: Callable[[float], str],
                      format_test: Callable[[dict], str], strategy: str = "random",
-                     profiling: Profiling = None) -> int:
+                     gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None,
+                     pruner: str | MedianPruner = "none", record_progress: bool = False) -> int:
     """执行限时搜索，记录右连续阶梯曲线并独立重训获胜配置。"""
     if not isfinite(budget_s) or budget_s <= 0:
         raise ValueError("--budget-minutes 必须是正数")
     if trials is not None and trials < 1:
         raise ValueError("--trials 必须是正整数")
     search_method = _search_method(strategy)
+    if strategy == "beyesian":
+        _validate_gp_kernel(gp_kernel)
+    policy = resolve_pruner(pruner)
+    max_epochs = pruning_epochs(executor) if record_progress or policy is not None else None
 
     # 在计时前检查绘图依赖，运行后始终使用无窗口的 SVG 后端。
     import matplotlib
@@ -111,7 +125,8 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
             protocol={**protocol, "matplotlib": matplotlib.__version__},
             plot_ylabel=plot_ylabel, format_validation=format_validation,
             format_epoch_validation=format_epoch_validation, format_test=format_test,
-            strategy=strategy, search_method=search_method, profile=profile,
+            strategy=strategy, gp_kernel=gp_kernel, search_method=search_method, profile=profile,
+            pruner=policy, max_epochs=max_epochs,
         )
     if owned:
         report["profiling"] = profile_reference(profile, completed=True)
@@ -125,7 +140,7 @@ def _write_report(path: Path, report: dict) -> None:
 
 def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protocol,
                       plot_ylabel, format_validation, format_epoch_validation, format_test,
-                      strategy, search_method, profile):
+                      strategy, gp_kernel, search_method, profile, pruner, max_epochs):
     interrupted = fatal_error = False
     with (output / "events.jsonl").open("w", encoding="utf-8") as stream:
         start = time.perf_counter()
@@ -133,22 +148,36 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         logger = _ConsoleLogger(stream, start, budget_s, format_validation)
         on_epoch = _show_epoch("搜索", start, format_epoch_validation, deadline, profile=profile)
 
-        def execute(config) -> TrialResult:
+        def execute(config, report_progress=None) -> TrialResult:
             nonlocal fatal_error
             try:
-                result = executor.execute(config, deadline=deadline, on_epoch=on_epoch)
+                if report_progress is None:
+                    result = executor.execute(config, deadline=deadline, on_epoch=on_epoch)
+                else:
+                    result = executor.execute_with_progress(
+                        config, report_progress, deadline=deadline, on_epoch=on_epoch,
+                    )
             except Exception:
                 # 数值发散由执行器返回失败试验，未处理的异常终止后续搜索。
                 fatal_error = True
                 raise
             completed = time.perf_counter()
+            if result.status in {"completed", "pruned"} and completed >= deadline:
+                return replace(
+                    result, objective=float("inf"), status="timed_out", error="验证完成时已超过搜索预算",
+                )
             if result.status == "completed":
-                if completed > deadline:
-                    return TrialResult(float("inf"), status="timed_out", error="验证完成时已超过搜索预算")
                 result.metrics["completion_elapsed_s"] = completed - start
             return result
 
-        agent = create_search(strategy, execute, space, n_trials=trials, seed=seed, logger=logger)
+        search_executor = execute
+        if max_epochs is not None:
+            search_executor = SimpleNamespace(epochs=max_epochs, execute=execute, execute_with_progress=execute)
+        agent = create_search(
+            strategy, search_executor, space, n_trials=trials, seed=seed, logger=logger,
+            pruner=pruner if pruner is not None else "none", gp_kernel=gp_kernel,
+            record_progress=max_epochs is not None,
+        )
         try:
             search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error)
         except KeyboardInterrupt:
@@ -165,7 +194,8 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     else:
         stop_reason = "trial_limit"
 
-    points = _curve(search.events, search_elapsed, len(search.trials))
+    attempts = sum(event.event == "decide" for event in search.events)
+    points = _curve(search.events, search_elapsed, attempts)
     plot_path = output / "anytime.svg"
     has_plot = bool(points) and plot_anytime(
         plot_path, {search_method: points}, plot_ylabel, 1, x_key="elapsed_s",
@@ -175,25 +205,48 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         "strategy": strategy,
         "protocol": protocol,
         "search": {"budget_s": budget_s, "elapsed_s": search_elapsed,
-                   "max_trials": trials, "stop_reason": stop_reason},
+                   "max_trials": trials, "attempted_trials": attempts, "stop_reason": stop_reason},
         "anytime": {"axis": "elapsed_s", "points": points, "plot": plot_path.name if has_plot else None},
         "outer_test": {"status": "skipped"},
+        "total": {"elapsed_s": search_elapsed},
     }
+    if strategy == "beyesian":
+        report["gp_kernel"] = gp_kernel
+    report.setdefault("pruner", {"name": "none"})
+    results = [trial["result"] for trial in search.trials]
+    counts = Counter(result["status"] for result in results)
+    report["search"]["trial_counts"] = {
+        status: counts[status] for status in ("completed", "pruned", "failed", "timed_out")
+    }
+    completed_epochs = [
+        result["metrics"]["epochs_completed"] for result in results if "epochs_completed" in result["metrics"]
+    ]
+    if completed_epochs or max_epochs is not None:
+        report["search"]["completed_epochs"] = sum(completed_epochs)
+        report["total"]["completed_epochs"] = sum(completed_epochs)
     report_path = output / "report.json"
 
     _write_report(report_path, report)
-    print(f"[搜索结束] {stop_reason} | {len(search.trials)} 次试验 | 用时 {search_elapsed:.1f}s", flush=True)
+    print(f"[搜索结束] {stop_reason} | {attempts} 次试验 | 用时 {search_elapsed:.1f}s", flush=True)
 
     if search.best_config is not None and not interrupted and stop_reason != "trial_failed":
         print(f"[外层测试] 最佳配置 {search.best_config} | 用训练+验证数据重训，单独计时", flush=True)
         refit_start = time.perf_counter()
         profile_start = profile.offset_ns if profile is not None else None
+        refit_epochs_completed = 0
+        show_refit = _show_epoch("重训", refit_start, format_epoch_validation, profile=profile)
+
+        def on_refit_epoch(epoch: int, loss: float, validation: float | None) -> None:
+            nonlocal refit_epochs_completed
+            refit_epochs_completed = epoch
+            show_refit(epoch, loss, validation)
+
         try:
             with profile_phase(profile, "automl.refit", seed=seed, strategy=strategy,
                                config=search.best_config):
                 metrics = executor.evaluate_final(
                     search.best_config,
-                    on_epoch=_show_epoch("重训", refit_start, format_epoch_validation, profile=profile),
+                    on_epoch=on_refit_epoch,
                     checkpoint=output / "best_checkpoint.bin",
                 )
                 # 保持失败时的报告可读，拒绝会导致 JSON 无效的外层指标。
@@ -206,7 +259,15 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         except Exception as exc:
             report["outer_test"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             print(f"[外层测试] {report['outer_test']['error']}", flush=True)
-        report["outer_test"]["elapsed_s"] = time.perf_counter() - refit_start
+        outer = report["outer_test"]
+        outer["elapsed_s"] = time.perf_counter() - refit_start
+        if max_epochs is not None:
+            outer.setdefault("epochs_completed", refit_epochs_completed)
+        report["total"]["elapsed_s"] = search_elapsed + outer["elapsed_s"]
+        if "completed_epochs" in report["search"] and "epochs_completed" in outer:
+            report["total"]["completed_epochs"] = report["search"]["completed_epochs"] + outer["epochs_completed"]
+        else:
+            report["total"].pop("completed_epochs", None)
         if profile is not None:
             report["outer_test"]["profiling"] = profile_window(profile, profile_start)
         _write_report(report_path, report)

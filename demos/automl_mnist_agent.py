@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "code"))
 from eneuro.agent import MNISTExecutor, SearchSpace, make_tiny_mnist
 from eneuro.agent._profiling import Profiling, add_profiling_arguments, profiling_from_args
 from eneuro.agent.evaluation import run_evaluation
-from eneuro.agent.search import SEARCH_STRATEGIES
+from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 
 
 def _load_mnist(path: str | Path):
@@ -57,7 +57,8 @@ def run_mnist_demo(trials: int = 4, seed: int = 7, output: str | Path = "artifac
                    data: str | Path | None = None, train_samples: int = 256,
                    test_samples: int = 256, epochs: int = 1, *, val_samples: int = 64,
                    inner_folds: int = 1, runs: int = 1, split_seed: int = 0,
-                   strategy: str = "random", profiling: Profiling = None):
+                   strategy: str = "random", gp_kernel: str = DEFAULT_GP_KERNEL,
+                   profiling: Profiling = None):
     """执行 MNIST 调参和外层评估，返回首个种子的搜索结果。
 
     ``train_samples + val_samples`` 决定开发集的样本预算。留出模式下，
@@ -109,6 +110,7 @@ def run_mnist_demo(trials: int = 4, seed: int = 7, output: str | Path = "artifac
         runs=runs,
         output=output,
         strategy=strategy,
+        gp_kernel=gp_kernel,
         profiling=profiling,
         protocol={
             "task": "mnist",
@@ -148,6 +150,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=4)
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES, default="random", help="搜索策略，默认随机搜索")
+    parser.add_argument("--gp-kernel", choices=GP_KERNELS, default=DEFAULT_GP_KERNEL,
+                        help="贝叶斯优化使用的 GP 核，默认 %(default)s")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--data", default=None, help="MNIST pickle 或 gzip 压缩 pickle 路径")
     parser.add_argument("--train-samples", type=int, default=256)
@@ -165,4 +169,4 @@ if __name__ == "__main__":
                    args.train_samples, args.test_samples, args.epochs,
                    val_samples=args.val_samples, inner_folds=args.inner_folds,
                    runs=args.runs, split_seed=args.split_seed, strategy=args.strategy,
-                   profiling=profiling_from_args(args))
+                   gp_kernel=args.gp_kernel, profiling=profiling_from_args(args))

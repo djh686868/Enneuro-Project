@@ -1,0 +1,18 @@
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+$cacheDir = Join-Path $repo '.pytest_cache'
+$testTemp = Join-Path $cacheDir "agent-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+
+Push-Location -LiteralPath $repo
+try {
+    python -m pytest --basetemp $testTemp -q `
+        tests/test_agent_pruning.py tests/test_agent_pruner_comparison.py `
+        tests/test_agent_automl.py tests/test_agent_search_strategies.py
+    $testExitCode = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+
+exit $testExitCode

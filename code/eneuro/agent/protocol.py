@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import isfinite
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,8 @@ class TrialResult:
     status: str = "completed"
     error: str | None = None
     profiling: dict[str, Any] | None = None
+    intermediate_values: dict[str, float] | None = None
+    pruning: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换成报告层可直接序列化的普通字典。"""
@@ -81,6 +83,10 @@ class TrialResult:
         }
         if self.profiling is not None:
             result["profiling"] = self.profiling
+        if self.intermediate_values is not None:
+            result["intermediate_values"] = dict(self.intermediate_values)
+        if self.pruning is not None:
+            result["pruning"] = dict(self.pruning)
         return result
 
 
@@ -91,6 +97,20 @@ class Executor(Protocol):
         搜索器只依赖这个最小接口，因此可以接入真实训练、合成目标、
         外部命令或远程任务。执行器内部负责把训练细节压缩成一个目标值
         和一组附加指标。
+        """
+
+
+class ProgressExecutor(Executor, Protocol):
+    """An executor that can stop between epochs after a validation report."""
+
+    epochs: int
+
+    def execute_with_progress(self, config: Mapping[str, Any],
+                              report_progress: Callable[[int, float], bool]) -> TrialResult:
+        """Report each validated epoch (1-based) and its minimization objective.
+
+        Call synchronously before starting the next epoch. When the callback
+        returns true, stop training and return a pruned result.
         """
 
 
@@ -134,6 +154,7 @@ class SearchResult:
     best_result: TrialResult | None
     seed: int
     profiling: dict[str, Any] | None = None
+    pruner: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """将汇总结果展开为 JSON 兼容结构。"""
@@ -146,4 +167,6 @@ class SearchResult:
         }
         if self.profiling is not None:
             result["profiling"] = self.profiling
+        if self.pruner is not None:
+            result["pruner"] = dict(self.pruner)
         return result

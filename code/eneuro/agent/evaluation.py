@@ -15,7 +15,7 @@ from ..profiling import ProfileSession
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
 from .logger import EventLogger
 from .protocol import SearchResult, SearchSpace, TrialResult
-from .search import SEARCH_STRATEGIES, SequentialRandomSearch, create_search
+from .search import DEFAULT_GP_KERNEL, SEARCH_STRATEGIES, SequentialRandomSearch, _validate_gp_kernel, create_search
 
 
 class EvaluationExecutor(Protocol):
@@ -169,13 +169,17 @@ def _outer_score(executor: EvaluationExecutor, config: dict | None, metric: str,
 def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search_space: SearchSpace, *,
                    baseline_config: dict, n_trials: int, seed: int, runs: int,
                    output: str | Path, protocol: Mapping[str, Any], strategy: str = "random",
-                   profiling: Profiling = None) -> SearchResult:
+                   gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None) -> SearchResult:
     """每个种子用相同协议比较两种方法，先锁定各自配置，再做外层评估。"""
     if runs < 1:
         raise ValueError("runs must be positive")
     if n_trials < 1:
         raise ValueError("n_trials must be positive")
     search_method = _search_method(strategy)
+    search_metadata = {"strategy": strategy}
+    if strategy == "beyesian":
+        _validate_gp_kernel(gp_kernel)
+        search_metadata["gp_kernel"] = gp_kernel
     directory = Path(output)
     objective = protocol["objective"]
     metric = protocol["test_metric"]
@@ -183,22 +187,22 @@ def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search
     primary = None
     with profile_run(
         profiling, name="automl_evaluation", output_dir=directory / "profiling",
-        seed=seed, runs=runs, strategy=strategy, task=protocol.get("task"),
-        model=protocol.get("model"), device=protocol.get("device"),
+        seed=seed, runs=runs, task=protocol.get("task"),
+        model=protocol.get("model"), device=protocol.get("device"), **search_metadata,
     ) as (profile, owned):
         for run_seed in range(seed, seed + runs):
             search_executor = executor_factory(run_seed)
             baseline_executor = executor_factory(run_seed)
             logger = EventLogger()
             agent = create_search(strategy, search_executor, search_space, n_trials=n_trials,
-                                  seed=run_seed, logger=logger)
+                                  seed=run_seed, logger=logger, gp_kernel=gp_kernel)
             start = time.perf_counter()
             with profile_phase(profile, "automl.search", seed=run_seed, method=search_method):
                 result = agent.run()
             search_elapsed = time.perf_counter() - start
             if primary is None:
                 primary = result
-                logger.write_json(directory / "report.json", {**result.to_dict(), "strategy": strategy})
+                logger.write_json(directory / "report.json", {**result.to_dict(), **search_metadata})
                 logger.write_jsonl(directory / "events.jsonl", result.events)
 
             baseline = SequentialRandomSearch(baseline_executor, n_trials=1, seed=run_seed)
@@ -226,14 +230,14 @@ def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search
             })
     if owned:
         primary.profiling = profile_reference(profile, completed=True)
-        EventLogger().write_json(directory / "report.json", {**primary.to_dict(), "strategy": strategy})
+        EventLogger().write_json(directory / "report.json", {**primary.to_dict(), **search_metadata})
 
     curves = {method: _anytime_curve([run[method]["trials"] for run in records], n_trials)
               for method in (search_method, "fixed_baseline")}
     has_plot = plot_anytime(directory / "anytime.svg", curves, objective, runs)
     evaluation = {
         "protocol": dict(protocol),
-        "strategy": strategy,
+        **search_metadata,
         "environment": {"platform": platform.platform(), "processor": platform.processor(),
                         "python": platform.python_version(), "numpy": np.__version__},
         "max_configurations": n_trials,

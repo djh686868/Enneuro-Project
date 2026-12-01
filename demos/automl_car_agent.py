@@ -21,7 +21,7 @@ from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import Profiling, add_profiling_arguments, profiling_from_args
 from eneuro.agent.car_executor import CarBehavioralCloningExecutor
 from eneuro.agent.evaluation import run_evaluation
-from eneuro.agent.search import SEARCH_STRATEGIES
+from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 
 
 def run_car_demo(data_dir: str | Path, *, trials: int = 3, epochs: int = 1,
@@ -30,7 +30,7 @@ def run_car_demo(data_dir: str | Path, *, trials: int = 3, epochs: int = 1,
                  cameras: tuple[str, ...] = ("center", "left", "right"),
                  max_samples: int | None = None, runs: int = 1,
                  output: str | Path = "artifacts/automl_car_full", strategy: str = "random",
-                 profiling: Profiling = None):
+                 gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None):
     """构造车辆执行器、运行固定预算搜索并保存报告。
 
     按驾驶记录划分数据，内层验证 MSE 用于选配置，外层 MSE/MAE 用于报告。
@@ -55,6 +55,7 @@ def run_car_demo(data_dir: str | Path, *, trials: int = 3, epochs: int = 1,
         runs=runs,
         output=output,
         strategy=strategy,
+        gp_kernel=gp_kernel,
         profiling=profiling,
         protocol={
             "task": "car_behavioral_cloning", "objective": "val_mse", "test_metric": "test_mse",
@@ -85,6 +86,8 @@ def main() -> int:
                         help="包含 driving_log.csv 和 IMG/ 的目录，默认使用项目根目录下的 data/")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES, default="random", help="搜索策略，默认随机搜索")
+    parser.add_argument("--gp-kernel", choices=GP_KERNELS, default=DEFAULT_GP_KERNEL,
+                        help="贝叶斯优化使用的 GP 核，默认 %(default)s")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--runs", type=int, default=1, help="重复运行次数，使用连续的随机种子")
@@ -112,6 +115,7 @@ def main() -> int:
         runs=args.runs,
         output=args.output,
         strategy=args.strategy,
+        gp_kernel=args.gp_kernel,
         profiling=profiling_from_args(args),
     )
     return 0

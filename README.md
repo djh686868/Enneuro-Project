@@ -122,6 +122,46 @@ model = Sequential(
 )
 ```
 
+### 保存模型与迁移训练
+
+| 文件或来源 | Serializer 支持的操作 |
+| --- | --- |
+| EnNeuro `.npz` | 在一个文件里保存结构、参数、BatchNorm 统计量和冻结标记。二进制数组直接读写，本地重建只需 EnNeuro。 |
+| PyTorch `.pt`、`.pth`、`.bin` | 读写 PyTorch 布局的 `state_dict`，可识别 `state_dict` 和 `model_state_dict` 包装。读取需要支持 `weights_only=True` 的 PyTorch。 |
+| `.safetensors` | 安装可选依赖 `safetensors` 后可读写权重。导出使用 PyTorch 参数名和轴顺序。 |
+| Keras | `from_keras` 导入已构建的二维输入 Sequential Dense 网络。已有 EnNeuro 网络也可通过 `layout="keras"` 加载具名数组或 safetensors，包括 Dense、卷积及 BatchNorm 权重。 |
+| 旧版 EnNeuro `.json` | 保留 Web JSON 和旧接口。带受支持结构描述的文件可直接重建，旧版独立的 `*.config.json` 也可使用。 |
+
+下面以本地保存的 torchvision ResNet18 权重为例，加载骨干、更换分类头并创建微调优化器。模型定义应与预训练权重匹配。
+
+```python
+import torch
+from torchvision.models import resnet18
+from eneuro.nn import Linear
+from eneuro.nn.optim import SGD
+from eneuro.utils import Serializer
+
+source = resnet18(weights=None)
+source.load_state_dict(torch.load("resnet18.pth", map_location="cpu", weights_only=True))
+model = Serializer.from_pytorch(source)
+
+for param in model.params():
+    param.requires_grad = False
+model.fc = Linear(out_size=5, in_size=model.fc.in_size)
+optimizer = SGD(model.get_params_list(), lr=0.01)
+
+Serializer.save(model, "finetune.npz")
+restored = Serializer.load_model("finetune.npz")  # 也可传 device="cuda"
+```
+
+已有目标模型时，可直接调用 `report = Serializer.load_weights(target, "pretrained.safetensors", strict=False)`。此模式按名称、层类型和形状加载，保留目标设备、数据类型及冻结设置。通过 `report.loaded_keys`、`missing_keys`、`unexpected_keys`、`mismatched_keys` 和 `ignored_keys` 核对迁移结果。默认的严格模式在修改参数前校验全部权重。名称不同可传入源名到目标路径的映射，例如 `key_map={"classifier.weight": "head/W", "classifier.bias": "head/b"}`。
+
+PyTorch 结构转换支持常见的 Sequential 层与可由 FX 静态追踪的单输入 CNN，包括卷积、全连接、池化、BatchNorm、展平和残差加法。未实现的算子会报告错误。预测对比时使用 PyTorch 的 `eval()` 和 EnNeuro 的 `Config.test_mode()`。Keras Dense 导入支持 linear、relu、sigmoid 和 softmax 激活。
+
+自定义 EnNeuro 模型可通过 `Serializer.load_model("custom.npz", model_factory=MyModel)` 提供本地构造函数。加载外部纯权重文件时可传入 `model_config` 或 `model_factory` 指定结构。继续原训练且需要恢复优化器和 epoch 时，使用已有的 `save_checkpoint` / `load_checkpoint` 接口和对应断点格式。
+
+在仓库根目录运行 `python code/tests/bench_serializer.py` 可测量本机 JSON 与 NPZ 的读写耗时和文件大小。
+
 ## 核心模块
 
 ### nn 模块

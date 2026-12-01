@@ -18,14 +18,18 @@ from .executors import MNISTExecutor, SyntheticObjectiveExecutor, make_tiny_mnis
 from .car_executor import CarBehavioralCloningExecutor, SteeringDataset, read_steering_rows
 # 报告器和协议对象是上层编排代码最常使用的公共 API。
 from .logger import EventLogger, JSONReporter
-from .protocol import AgentEvent, Executor, SearchResult, SearchSpace, TrialResult
-from .search import (SEARCH_STRATEGIES, AutoMLAgent, BayesianOptimizationSearch, EvolutionarySearch,
-                     LocalSearch, SequentialRandomSearch, SequentialRandomSearcher, create_search)
+from .protocol import AgentEvent, Executor, ProgressExecutor, SearchResult, SearchSpace, TrialResult
+from .pruner import MedianPruner
+from .search import (DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES, AutoMLAgent,
+                     BayesianOptimizationSearch, EvolutionarySearch, LocalSearch,
+                     SequentialRandomSearch, SequentialRandomSearcher, create_search)
 
 __all__ = [
     "AgentEvent", "Executor", "EventLogger", "JSONReporter", "MNISTExecutor",
     "SearchResult", "SearchSpace", "SequentialRandomSearch", "SequentialRandomSearcher",
     "AutoMLAgent", "SyntheticObjectiveExecutor", "TrialResult", "make_tiny_mnist",
     "LocalSearch", "EvolutionarySearch", "BayesianOptimizationSearch", "create_search", "SEARCH_STRATEGIES",
+    "GP_KERNELS", "DEFAULT_GP_KERNEL",
     "CarBehavioralCloningExecutor", "SteeringDataset", "read_steering_rows",
+    "MedianPruner", "ProgressExecutor",
 ]
