@@ -260,6 +260,42 @@ def test_car_weighted_steering_mse_uses_raw_units_across_batches():
     assert weighted == pytest.approx(0.13)
 
 
+def test_car_search_reports_weighted_scores_and_preserves_best_refit_epoch(tmp_path, monkeypatch):
+    import pickle
+
+    images = tmp_path / "IMG"
+    images.mkdir()
+    lines = ["center,steering,throttle,brake,speed"]
+    for i in range(4):
+        (images / f"{i}.jpg").touch()
+        lines.append(f"IMG/{i}.jpg,0.2,0.8,0,10")
+    (tmp_path / "driving_log.csv").write_text("\n".join(lines), encoding="utf-8")
+    monkeypatch.setattr("eneuro.agent.car_executor.preprocess_camera_image",
+                        lambda *args: np.zeros((3, 32, 32), dtype=np.float32))
+
+    executor = CarBehavioralCloningExecutor(
+        tmp_path, model="resnet18", select_center_steering=True, turn_weight=3,
+        epochs=2, refit_epochs=2, refit_validate_every=1, image_size=(32, 32),
+    )
+    weighted_scores = iter((0.4, 0.3, 0.2, 0.6, 0.5))
+    monkeypatch.setattr(executor, "_evaluate", lambda *args, **kwargs: (
+        2.0, 1.0, {"steering": {"rmse": 1.0}}, next(weighted_scores),
+    ))
+    config = {"batch_size": 2, "lr": 3e-5, "optimizer": "sgd"}
+    progress = []
+    trial = executor.execute_with_progress(config, lambda epoch, score: progress.append((epoch, score)))
+    assert trial.status == "completed" and trial.objective == 0.3
+    assert progress == [(1, 0.4), (2, 0.3)]
+
+    checkpoint = tmp_path / "best.bin"
+    test_scores = executor.evaluate_final(config, checkpoint=checkpoint)
+    assert test_scores["epochs_completed"] == 2
+    assert test_scores["selected_epoch"] == 1
+    assert test_scores["test_steering_weighted_mse"] == 0.5
+    with checkpoint.open("rb") as handle:
+        assert pickle.load(handle)["epoch"] == 1
+
+
 def test_donkeycar_holdout_orders_ids_and_preserves_steering(tmp_path):
     for image_id in (0, 1, 2, 10, 11, 12, 13, 14, 15, 16):
         (tmp_path / f"{image_id}_-0.0667.jpg").touch()

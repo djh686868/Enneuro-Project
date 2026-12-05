@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "code"))
 from eneuro.agent import CarBehavioralCloningExecutor, SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
 from eneuro.agent._cli import add_workflow_arguments, expert_reports_from_args, run_from_sources
+from eneuro.agent.car_executor import STEERING_AUGMENTATION
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
 

@@ -618,14 +618,12 @@ class CarBehavioralCloningExecutor:
                 if not isfinite(train_mse):
                     raise _NonFiniteTrial("车辆训练损失出现非有限值")
                 train_mse_by_epoch.append(train_mse)
-                if report_progress is not None:
-                    scores = score(score_loader, score_weights, split)
                 if validate_each_epoch:
-                    scores = score()
+                    scores = score(score_loader, score_weights, split)
                     if on_epoch is not None:
                         on_epoch(epoch, train_mse, scores[3])
                     _check_deadline(deadline)
-                    if report_progress is not None and report_progress(epoch, scores[0]) and epoch < epochs:
+                    if report_progress is not None and report_progress(epoch, scores[3]) and epoch < epochs:
                         break
                 elif refit_validation is not None and (epoch % self.refit_validate_every == 0 or epoch == epochs):
                     validation = score(refit_loader, refit_weights, "val")[3]
@@ -678,17 +676,8 @@ class CarBehavioralCloningExecutor:
             metrics.update(selected_epoch=selected_epoch, refit_validation_curve=refit_scores,
                            refit_validation_metric=f"val_{self.selection_metric}")
         if checkpoint is not None:
-            from eneuro.utils.serializer import Serializer
-
-            model_config = {"type": "TinySteeringRegressor" if self.model == "tiny" else type(model).__name__,
-                            "image_size": list(self.image_size)}
-            if self.model == "resnet18":
-                model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
-            if normalization:
-                model_config["target_normalization"] = normalization
-            with profile_span(profile, "automl.checkpoint"):
-                Serializer.save_checkpoint_binary(model, optimizer, epochs_completed, checkpoint,
-                                                  model_config=model_config)
+            if selected_epoch is None:
+                save_checkpoint(epochs_completed)
             metrics["checkpoint"] = str(checkpoint)
         return metrics
 
