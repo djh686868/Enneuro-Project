@@ -6,11 +6,12 @@ import multiprocessing as mp
 from queue import Empty
 import time
 
+from .._nvtx import nvtx_enabled, nvtx_range
 from ..profiling import ProfileConfig, ProfileSession, current_profile
 from ..profiling.distributed import summarize_timings
 from .client import PSClient
 from .server import run_server
-from .worker import run_worker
+from .worker import run_with_nvtx, run_worker
 
 
 @dataclass
@@ -43,7 +44,7 @@ def launch(model_factory, dataset_factory, loss_fn, optimizer_factory, config=No
 
     profile_config = ProfileConfig.coerce(profiling)
     if not profile_config.enabled and active is None:
-        return _launch(*args)
+        return _launch_with_profile(None, *args)
     with ProfileSession(profile_config, name='distributed', metadata={
         'backend': config.backend, 'world_size': config.world_size, 'epochs': config.epochs,
         'global_batch_size': config.global_batch_size, 'metrics_dir': str(config.metrics_dir),
@@ -61,7 +62,8 @@ def launch(model_factory, dataset_factory, loss_fn, optimizer_factory, config=No
 def _launch_with_profile(profile, model_factory, dataset_factory, loss_fn, optimizer_factory, config):
     args = model_factory, dataset_factory, loss_fn, optimizer_factory, config
     if profile is None:
-        return _launch(*args)
+        with nvtx_range('distributed.launch'):
+            return _launch(*args)
     with profile.span('distributed.launch'):
         result = _launch(*args)
     profile.observe('distributed', summarize_timings(
@@ -96,8 +98,10 @@ def _launch_ps(context, model_factory, dataset_factory, loss_fn, optimizer_facto
     ready, errors = context.Event(), context.Queue()
     bound_port = context.RawValue('i', 0)
     last_update = context.Value('d', time.monotonic())
-    ps = context.Process(target=run_server,
-                         args=(model_factory, optimizer_factory, config, ready, errors, bound_port, last_update),
+    nvtx = nvtx_enabled()
+    ps = context.Process(target=run_with_nvtx,
+                         args=(run_server, nvtx, model_factory, optimizer_factory, config,
+                               ready, errors, bound_port, last_update),
                          name='ParameterServer')
     workers = []
     ps.start()
@@ -106,8 +110,9 @@ def _launch_ps(context, model_factory, dataset_factory, loss_fn, optimizer_facto
             raise RuntimeError('parameter server did not start')
         config = replace(config, port=bound_port.value)
         for rank in range(config.world_size):
-            process = context.Process(target=run_worker,
-                                      args=(rank, model_factory, dataset_factory, loss_fn, config, errors),
+            process = context.Process(target=run_with_nvtx,
+                                      args=(run_worker, nvtx, rank, model_factory, dataset_factory,
+                                            loss_fn, config, errors),
                                       name=f'Worker-{rank}')
             process.start()
             workers.append(process)

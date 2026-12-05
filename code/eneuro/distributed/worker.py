@@ -3,12 +3,19 @@
 import time
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_range, nvtx_scope
 from ..base import Tensor, as_array
 from ..train.trainer import Trainer
 from .client import PSClient
 from .monitor import Monitor
 from .partition import worker_batches
 from .state import load_state
+
+
+def run_with_nvtx(target, enabled, *args):
+    """Activate range collection in a spawned training process."""
+    with nvtx_scope(enabled):
+        return target(*args)
 
 
 def gradient_steps(rank, trainer, dataset, config, monitor):
@@ -20,16 +27,19 @@ def gradient_steps(rank, trainer, dataset, config, monitor):
                                  drop_last=config.drop_last)
         for indices in batches:
             start = time.perf_counter_ns()
-            samples = [dataset[index] for index in indices]
-            xb = Tensor.stack([Tensor(as_array(sample[0])) for sample in samples])
-            yb = Tensor.stack([Tensor(as_array(sample[1])) for sample in samples])
+            with nvtx_range("distributed/load_batch"):
+                samples = [dataset[index] for index in indices]
+                xb = Tensor.stack([Tensor(as_array(sample[0])) for sample in samples])
+                yb = Tensor.stack([Tensor(as_array(sample[1])) for sample in samples])
             tick = time.perf_counter_ns()
-            loss, count, gradients = trainer.compute_batch_gradients(xb, yb)
+            with nvtx_range("distributed/compute_gradients"):
+                loss, count, gradients = trainer.compute_batch_gradients(xb, yb)
             monitor.log('compute', tick, step=step, loss=loss, sample_count=count)
             yield step, start, count, gradients
             step += 1
 
 
+@nvtx_annotate("distributed/ps_worker")
 def run_worker(rank, model_factory, dataset_factory, loss_fn, config, errors):
     client = None
     try:

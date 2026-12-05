@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_range
 from ..profiling import current_profile
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
 from .events import ExperimentEvent
@@ -72,6 +73,7 @@ class _SequentialSearch:
         self.logger.emit("observe", tid, **observation)
         return observation
 
+    @nvtx_annotate("automl/decide")
     def decide(self, trial_id: int | None = None) -> dict[str, Any]:
         """生成下一组配置并记录决策事件。"""
         tid = self._current_trial + 1 if trial_id is None else int(trial_id)
@@ -195,6 +197,7 @@ class _SequentialSearch:
         self.logger.emit("execute", tid, config=config, result=result.to_dict())
         return result
 
+    @nvtx_annotate("automl/feedback")
     def feedback(self, config: Mapping[str, Any], result: TrialResult, trial_id: int | None = None) -> None:
         """保存本轮配置和结果，并发布反馈事件。"""
         tid = self._current_trial if trial_id is None else int(trial_id)
@@ -214,7 +217,7 @@ class _SequentialSearch:
         if self.n_trials is None and should_stop is None:
             raise ValueError("unbounded trial count requires a stop condition")
         trial_ids = count() if self.n_trials is None else range(self.n_trials)
-        with self._profile_scope() as profile:
+        with self._profile_scope() as profile, nvtx_range("automl/search_loop"):
             self._profile_report = profile_reference(profile, completed=False) if profile is not None else None
             if self.expert_advisor is not None:
                 self.expert_advisor.begin(trigger)

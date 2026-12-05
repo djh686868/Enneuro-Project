@@ -1,15 +1,15 @@
 """Optional NVTX annotations and argv plans for NVIDIA Nsight CLI tools."""
 
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
-from functools import cached_property
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import shutil
 
+from .._nvtx import NVTX, NVTX_DOMAIN
 
-NVTX_DOMAIN = "eneuro"
+
 _NSYS_REPORTS = (
     "cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,"
     "nvtx_sum,nvtx_gpu_proj_sum"
@@ -18,54 +18,6 @@ _WINDOWS_LOCATIONS = {
     "nsys": ("Nsight Systems *", "target-windows*/nsys.exe"),
     "ncu": ("Nsight Compute *", "target/windows*/ncu.exe"),
 }
-
-
-class NVTX:
-    """Create scoped annotations without synchronizing CUDA streams."""
-
-    def __init__(self, enabled: bool = False):
-        self.enabled = enabled
-
-    @cached_property
-    def _provider(self):
-        try:
-            from nvtx import annotate
-
-            if callable(annotate):
-                return "nvtx", annotate
-        except Exception:
-            pass
-
-        try:
-            from cupy.cuda import nvtx
-            from cupyx.profiler import time_range
-
-            if nvtx.available:
-                return "cupy", time_range
-        except Exception:
-            return None, None
-        return None, None
-
-    @property
-    def backend(self) -> str | None:
-        """The annotation provider, if enabled and available."""
-        return self._provider[0] if self.enabled else None
-
-    @property
-    def domain(self) -> str | None:
-        """The named NVTX domain, or None for the default domain."""
-        return NVTX_DOMAIN if self.backend == "nvtx" else None
-
-    def range(self, name: str):
-        """Return an annotation context, or a no-op when unavailable."""
-        if not self.enabled:
-            return nullcontext()
-        backend, factory = self._provider
-        if backend == "nvtx":
-            return factory(name, domain=NVTX_DOMAIN)
-        if backend == "cupy":
-            return factory(name)
-        return nullcontext()
 
 
 @contextmanager

@@ -53,6 +53,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from eneuro._nvtx import nvtx_range
+
 # ---------------------------------------------------------------------------
 ENEURO_DIR = Path(__file__).resolve().parents[1]        # .../code/eneuro
 DEFAULT_LIB_DIR = Path(os.environ.get("ENE_CUDA_LIB_DIR")
@@ -1002,7 +1004,8 @@ class DeviceAllocator:
         else:
             assert self._lib is not None
             self._bind_device()
-            raw = self._lib.dll.ene_mem_alloc(ctypes.c_size_t(total))
+            with nvtx_range("cuda/memory/alloc_device"):
+                raw = self._lib.dll.ene_mem_alloc(ctypes.c_size_t(total))
             if not raw:
                 code, msg = self._lib.last_error()
                 _raise_for(code, f"分配 {total} 字节失败: {msg}")
@@ -1072,9 +1075,10 @@ class DeviceAllocator:
         else:
             assert self._lib is not None
             self._bind_device()
-            code = int(self._lib.dll.ene_mem_upload(
-                ctypes.c_void_p(info.ptr), ctypes.c_void_p(arr.ctypes.data),
-                ctypes.c_size_t(arr.nbytes), ctypes.c_void_p(stream or 0)))
+            with nvtx_range("cuda/copy/H2D"):
+                code = int(self._lib.dll.ene_mem_upload(
+                    ctypes.c_void_p(info.ptr), ctypes.c_void_p(arr.ctypes.data),
+                    ctypes.c_size_t(arr.nbytes), ctypes.c_void_p(stream or 0)))
             self._lib._check(code, f"upload {arr.nbytes} 字节")
         self._stat_up_bytes += arr.nbytes
 
@@ -1087,9 +1091,10 @@ class DeviceAllocator:
         else:
             assert self._lib is not None
             self._bind_device()
-            code = int(self._lib.dll.ene_mem_download(
-                ctypes.c_void_p(arr.ctypes.data), ctypes.c_void_p(info.ptr),
-                ctypes.c_size_t(arr.nbytes), ctypes.c_void_p(stream or 0)))
+            with nvtx_range("cuda/copy/D2H"):
+                code = int(self._lib.dll.ene_mem_download(
+                    ctypes.c_void_p(arr.ctypes.data), ctypes.c_void_p(info.ptr),
+                    ctypes.c_size_t(arr.nbytes), ctypes.c_void_p(stream or 0)))
             self._lib._check(code, f"download {arr.nbytes} 字节")
         self._stat_down_bytes += arr.nbytes
 
@@ -1103,7 +1108,8 @@ class DeviceAllocator:
             return
         assert self._lib is not None
         self._bind_device()
-        code = int(self._lib.dll.ene_mem_sync(ctypes.c_void_p(stream or 0)))
+        with nvtx_range("cuda/sync/stream"):
+            code = int(self._lib.dll.ene_mem_sync(ctypes.c_void_p(stream or 0)))
         self._lib._check(code, "sync")
         self._sweep_pinned(force_stream=stream_ptr(stream))
         self._sweep_stream_guard()
@@ -1152,15 +1158,17 @@ class DeviceAllocator:
         """让 stream 上**后续**的工作都等该事件触发"""
         assert self._lib is not None
         self._bind_device()
-        self._lib._check(int(self._lib.dll.ene_mem_event_wait(
-            ctypes.c_void_p(event), ctypes.c_void_p(stream or 0))), "wait_event")
+        with nvtx_range("cuda/stream/wait_event"):
+            self._lib._check(int(self._lib.dll.ene_mem_event_wait(
+                ctypes.c_void_p(event), ctypes.c_void_p(stream or 0))), "wait_event")
 
     def event_sync(self, event: int) -> None:
         """主机等该事件（会阻塞，不许在持锁时调）"""
         assert self._lib is not None
         self._bind_device()
-        self._lib._check(int(self._lib.dll.ene_mem_event_sync(ctypes.c_void_p(event))),
-                         "event_sync")
+        with nvtx_range("cuda/sync/event"):
+            self._lib._check(int(self._lib.dll.ene_mem_event_sync(ctypes.c_void_p(event))),
+                             "event_sync")
 
     def event_done(self, event: int) -> bool:
         """非阻塞查询事件是否已完成"""
@@ -1222,7 +1230,8 @@ class DeviceAllocator:
 
         assert self._lib is not None
         self._bind_device()
-        ptr = self._lib.dll.ene_mem_host_alloc(ctypes.c_size_t(nbytes))
+        with nvtx_range("cuda/memory/alloc_pinned"):
+            ptr = self._lib.dll.ene_mem_host_alloc(ctypes.c_size_t(nbytes))
         if not ptr:
             code, msg = self._lib.last_error()
             _raise_for(code, f"分配 {nbytes} 字节锁页内存失败: {msg}")
@@ -1253,7 +1262,8 @@ class DeviceAllocator:
             return                                       # 主机回退：交回 GC
         if self._lib is not None:
             self._bind_device()
-            self._lib.dll.ene_mem_host_free(ctypes.c_void_p(ptr))
+            with nvtx_range("cuda/memory/free_pinned"):
+                self._lib.dll.ene_mem_host_free(ctypes.c_void_p(ptr))
 
     def _sweep_pinned(self, force_stream: Optional[int] = None) -> int:
         """回收已完成的在飞 pinned 缓冲；force_stream 指定时无条件回收该流的"""
@@ -1285,12 +1295,13 @@ class DeviceAllocator:
         fn = self._lib.dll.ene_mem_upload_async if up else self._lib.dll.ene_mem_download_async
         what = "upload_async" if up else "download_async"
         off = 0
-        while off < nbytes:
-            n = min(self._chunk_bytes, nbytes - off)
-            code = int(fn(ctypes.c_void_p(dst_ptr + off), ctypes.c_void_p(src_ptr + off),
-                          ctypes.c_size_t(n), s))
-            self._lib._check(code, f"{what} {n} 字节")
-            off += n
+        with nvtx_range("cuda/copy/H2D/async" if up else "cuda/copy/D2H/async"):
+            while off < nbytes:
+                n = min(self._chunk_bytes, nbytes - off)
+                code = int(fn(ctypes.c_void_p(dst_ptr + off), ctypes.c_void_p(src_ptr + off),
+                              ctypes.c_size_t(n), s))
+                self._lib._check(code, f"{what} {n} 字节")
+                off += n
 
     def _upload_async(self, info: _BlockInfo, src: np.ndarray,
                       stream: Optional[int]) -> None:
@@ -1312,7 +1323,8 @@ class DeviceAllocator:
         else:
             # pageable 源 -> 先落到 pinned staging（主机内 memcpy，约 10 GB/s），再异步 H2D
             pin = self._pinned_acquire(nbytes, np.uint8, "staging")
-            ctypes.memmove(pin._ptr, host_ptr, nbytes)
+            with nvtx_range("cuda/copy/H2D/staging"):
+                ctypes.memmove(pin._ptr, host_ptr, nbytes)
             self._issue_copy(info.ptr, pin._ptr, nbytes, stream, up=True)
             ev = self.create_event()
             self.record_event_on(ev, stream)             # 记在 copy 流上
@@ -1360,7 +1372,8 @@ class DeviceAllocator:
         dev = ctypes.c_void_p(dev_ptr)
         fn = self._lib.dll.ene_mem_upload if up else self._lib.dll.ene_mem_download
         args = (dev, host) if up else (host, dev)
-        code = int(fn(args[0], args[1], ctypes.c_size_t(len(data)), ctypes.c_void_p(0)))
+        with nvtx_range("cuda/memory/guard_copy"):
+            code = int(fn(args[0], args[1], ctypes.c_size_t(len(data)), ctypes.c_void_p(0)))
         self._lib._check(code, "越界哨兵拷贝")
         return buf.raw
 
@@ -1548,7 +1561,8 @@ class DeviceAllocator:
         if self._lib is None:
             return
         self._bind_device()
-        code = int(self._lib.dll.ene_mem_free(ctypes.c_void_p(info.alloc_ptr)))
+        with nvtx_range("cuda/memory/free_device"):
+            code = int(self._lib.dll.ene_mem_free(ctypes.c_void_p(info.alloc_ptr)))
         if code != ENE_OK and not quiet:
             err_code, msg = self._lib.last_error()
             _raise_for(err_code, f"释放 0x{info.ptr:x} 失败: {msg}")
@@ -1623,9 +1637,10 @@ class DeviceAllocator:
         会打一行警告，而不是静默踩坑。
         """
         if not self._host_mode and self._lib is not None:
-            for sid in {sid for _, sid, _ in self._pinned_inflight}:
-                self._lib.dll.ene_mem_sync(ctypes.c_void_p(sid))
-            self._lib.dll.ene_mem_sync(ctypes.c_void_p(0))
+            with nvtx_range("cuda/sync/allocator_close"):
+                for sid in {sid for _, sid, _ in self._pinned_inflight}:
+                    self._lib.dll.ene_mem_sync(ctypes.c_void_p(sid))
+                self._lib.dll.ene_mem_sync(ctypes.c_void_p(0))
 
         with self._lock:
             if self._closed:

@@ -52,6 +52,60 @@ def test_nvtx_ignores_optional_provider_initialization_errors(monkeypatch):
         assert markers.backend is None
 
 
+@pytest.mark.parametrize("batch_every", [0, 2])
+def test_trainer_nvtx_ranges_cover_unsampled_batches(monkeypatch, batch_every):
+    import numpy as np
+
+    from eneuro import _nvtx
+    from eneuro.base import Tensor
+    from eneuro.data import DataLoader
+    from eneuro.nn.loss import softmaxCrossEntropy
+    from eneuro.nn.module import Linear, Sequential
+    from eneuro.nn.optim import SGD
+    from eneuro.train import Trainer
+
+    stack = []
+    events = []
+    provider = ModuleType("nvtx")
+
+    @contextmanager
+    def annotate(name, *, domain):
+        assert domain == "eneuro"
+        stack.append(name)
+        events.append(tuple(stack))
+        try:
+            yield
+        finally:
+            assert stack.pop() == name
+
+    provider.annotate = annotate
+    monkeypatch.setitem(sys.modules, "nvtx", provider)
+    monkeypatch.setattr(_nvtx, "_PROCESS_NVTX", None)
+
+    inputs = np.arange(8, dtype=np.float32).reshape(4, 2)
+    dataset = list(zip(inputs, [0, 1, 1, 0]))
+    model = Sequential(Linear(2))
+    model(Tensor(inputs[:1]))
+    assert not events
+
+    trainer = Trainer(model, softmaxCrossEntropy, SGD(model.get_params_list(), lr=0.01))
+    trainer.fit(DataLoader(dataset, batch_size=2), DataLoader(dataset, batch_size=4),
+                epochs=1, batch_size=2, verbose=False,
+                profiling={"nvtx": True, "system_metrics": False, "batch_every": batch_every})
+
+    assert events.count(("fit", "train", "forward")) == 2
+    assert events.count(("fit", "train", "backward", "autograd/backward")) == 2
+    assert events.count(("fit", "train", "optimizer", "nn/optimizer:SGD")) == 2
+    assert ("fit", "validation", "validation_forward") in events
+    assert ("fit", "train", "forward", "nn/forward:Sequential", "nn/forward:Linear") in events
+    assert not stack
+    assert not _nvtx.nvtx_enabled()
+    if batch_every:
+        assert trainer.profile_report["timings"]["forward"]["wall_ms"]["count"] == 1
+    else:
+        assert "forward" not in trainer.profile_report["timings"]
+
+
 def test_nsight_plans_preserve_paths_and_training_arguments(monkeypatch):
     monkeypatch.setattr(nsight, "_find_nsight_executable", lambda name: f"path with space/{name}")
     target = ["python", "train.py", "--dataset", "path with space/data"]

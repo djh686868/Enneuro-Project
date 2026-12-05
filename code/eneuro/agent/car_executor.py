@@ -11,7 +11,7 @@ import csv
 import random
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import cached_property
 from math import isfinite
 from pathlib import Path
@@ -21,8 +21,10 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_range
 from ..profiling import current_profile
 from ..profiling.cuda import cuda_device_name
+from ._profiling import profile_span
 from .protocol import TrialResult
 
 DRIVING_TARGETS = ("steering", "throttle", "brake", "speed")
@@ -47,7 +49,8 @@ def _as_numpy(value: Any) -> np.ndarray:
         import cupy as cp  # type: ignore
 
         if isinstance(value, cp.ndarray):
-            return cp.asnumpy(value)
+            with nvtx_range("cuda/copy/D2H"):
+                return cp.asnumpy(value)
     except ImportError:
         pass
     return np.asarray(value)
@@ -145,6 +148,7 @@ class SteeringDataset:
         return Tensor(image), Tensor(target)
 
 
+@nvtx_annotate("automl/read_vehicle_manifest")
 def read_steering_rows(data_dir: str | Path, *, camera: str | Sequence[str] = "center",
                        max_samples: int | None = None, camera_correction: float = 0.2,
                        include_telemetry: bool = False) -> list[dict[str, Any]]:
@@ -478,6 +482,7 @@ class CarBehavioralCloningExecutor:
                 metrics.pop("checkpoint", None)
             return metrics
 
+    @nvtx_annotate("automl/vehicle_fit_and_score")
     def _fit_and_score(self, config: Mapping[str, Any], train_indices: list[int],
                        score_indices: list[int], split: str, *, epochs: int, deadline: float | None = None,
                        on_epoch=None, checkpoint: str | Path | None = None,
@@ -525,12 +530,14 @@ class CarBehavioralCloningExecutor:
             model = ResNet18Regressor(out_features=len(self.target_names))
         else:
             model = TinySteeringRegressor()
-        sample_x, _ = train_ds[0]
         # 先用 NumPy 的固定种子初始化延迟层，训练开始前再移动参数到 CUDA。
         # 初始化阶段禁用 BatchNorm 统计量更新。
-        with Config.no_grad(), Config.test_mode():
-            model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
-        model.to(self.device)
+        with nvtx_range("automl/initialize_model"):
+            sample_x, _ = train_ds[0]
+            with Config.no_grad(), Config.test_mode():
+                model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
+        with nvtx_range("automl/model_to_device"):
+            model.to(self.device)
         params = {}
         model._flatten_params(params)
         if self.device in {"cuda", "gpu"}:
@@ -567,7 +574,7 @@ class CarBehavioralCloningExecutor:
 
         def score(loader, weights, score_split):
             scoring_phase = "validation" if score_split == "val" else "automl.test"
-            with profile.span(scoring_phase, cuda=cuda) if profile is not None else nullcontext():
+            with profile_span(profile, scoring_phase, cuda=cuda):
                 mse, mae, per_target, weighted_mse = self._evaluate(
                     model, loader, meanSquaredError, self.device, Config,
                     deadline=deadline, normalization=normalization, steering_weights=weights,
@@ -588,7 +595,7 @@ class CarBehavioralCloningExecutor:
                 model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
             if normalization:
                 model_config["target_normalization"] = normalization
-            with profile.span("automl.checkpoint") if profile is not None else nullcontext():
+            with profile_span(profile, "automl.checkpoint"):
                 Serializer.save_checkpoint_binary(model, optimizer, epoch, checkpoint, model_config=model_config)
 
         epochs = max(1, epochs)
@@ -679,7 +686,7 @@ class CarBehavioralCloningExecutor:
                 model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
             if normalization:
                 model_config["target_normalization"] = normalization
-            with profile.span("automl.checkpoint") if profile is not None else nullcontext():
+            with profile_span(profile, "automl.checkpoint"):
                 Serializer.save_checkpoint_binary(model, optimizer, epochs_completed, checkpoint,
                                                   model_config=model_config)
             metrics["checkpoint"] = str(checkpoint)
@@ -698,19 +705,22 @@ class CarBehavioralCloningExecutor:
         with Config.using_config("enable_backprop", False), Config.using_config("train", False):
             for xb, yb in loader:
                 _check_deadline(deadline)
-                xb = xb.to(device)
-                yb = yb.to(device)
-                pred = model(xb)
-                diff = _as_numpy(pred.data - yb.data)
-                if normalization:
-                    batch_squared = np.square(diff, dtype=np.float64)
-                    squared += batch_squared.sum(axis=0)
-                    if steering_weights is not None:
-                        weighted_sum += float(steering_weights[count:count + len(diff)] @ batch_squared[:, 0])
-                else:
-                    loss_sum += float(_as_numpy(loss_fn(pred, yb).data)) * len(diff)
-                absolute += np.abs(diff).sum(axis=0, dtype=np.float64)
-                count += len(diff)
+                with nvtx_range("automl/score_to_device"):
+                    xb = xb.to(device)
+                    yb = yb.to(device)
+                with nvtx_range("automl/score_forward"):
+                    pred = model(xb)
+                with nvtx_range("automl/score_metrics"):
+                    diff = _as_numpy(pred.data - yb.data)
+                    if normalization:
+                        batch_squared = np.square(diff, dtype=np.float64)
+                        squared += batch_squared.sum(axis=0)
+                        if steering_weights is not None:
+                            weighted_sum += float(steering_weights[count:count + len(diff)] @ batch_squared[:, 0])
+                    else:
+                        loss_sum += float(_as_numpy(loss_fn(pred, yb).data)) * len(diff)
+                    absolute += np.abs(diff).sum(axis=0, dtype=np.float64)
+                    count += len(diff)
         _check_deadline(deadline)
         mae = absolute / count
         if normalization is None:

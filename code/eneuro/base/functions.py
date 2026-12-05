@@ -3,6 +3,7 @@ import time
 import os
 import math
 from contextlib import contextmanager
+from .._nvtx import nvtx_range
 from .core import Tensor 
 from .core import as_Tensor, as_array
 from .core import Function
@@ -194,11 +195,13 @@ def to_xp(arr, xp):
         arr = arr.data
     if xp is np:
         if has_cupy and isinstance(arr, cp.ndarray):
-            return cp.asnumpy(arr)
+            with nvtx_range("cuda/copy/D2H"):
+                return cp.asnumpy(arr)
         return arr
     else:  # xp is cp
         if isinstance(arr, np.ndarray):
-            return cp.asarray(arr)
+            with nvtx_range("cuda/copy/H2D"):
+                return cp.asarray(arr)
         return arr
 
 '''
@@ -865,15 +868,12 @@ def im2col_array(img, kernel_size, stride, pad, to_matrix=True, dilation=1, xp=N
         img_data = img.data if isinstance(img, Tensor) else img
         img_xp = get_array_module(img_data)
         if img_xp != xp:
-            # 根据目标xp模块正确转换数组类型
-            # 当xp是numpy但img是cupy时，需要使用cupy.asnumpy()
-            # 当xp是cupy但img是numpy时，需要使用cupy.asarray()
             if xp is np:
-                # 目标xp是numpy，源是cupy
-                img_data = cp.asnumpy(img_data)
+                with nvtx_range("cuda/copy/D2H"):
+                    img_data = cp.asnumpy(img_data)
             else:
-                # 目标xp是cupy，源是numpy
-                img_data = xp.asarray(img_data)
+                with nvtx_range("cuda/copy/H2D"):
+                    img_data = xp.asarray(img_data)
         img = img_data
 
     # CPU/GPU实现：使用NumPy/CuPy进行填充和patch提取
@@ -1114,7 +1114,9 @@ class Conv2d(Function):
         best_time = None
         for path in candidates:
             try:
-                t = time_path(path)
+                # Group the candidate's warmup, timed run, and existing waits.
+                with nvtx_range(f"cuda/conv2d/autotune/{path}"):
+                    t = time_path(path)
             except Exception:
                 continue
             if best_time is None or t < best_time:
@@ -1234,21 +1236,22 @@ class Conv2d(Function):
         self._used_fft = False
         path = self._get_forward_path(x, W, b)
         self._used_winograd = (path == 'winograd')
-        if path == 'winograd':
-            return self.winograd_conv2d_forward(x, W, b)
-        elif path == 'fft':
-            self._used_winograd = False
-            self._used_fft = True
-            return self.fft_conv2d_forward(x, W, b)
-        elif path == 'gemm':
-            self._used_winograd = False
-            self._used_fft = False
-            return self.gemm_conv2d_forward(x, W, b)
-        else:
-            self._used_winograd = False
-            self._used_fft = False
-            # 回退到原本基于 im2col + tensordot 的标准卷积
-            return self.im2col_conv2d_forward(x, W, b)
+        with nvtx_range(f"conv2d/forward/{path}"):
+            if path == 'winograd':
+                return self.winograd_conv2d_forward(x, W, b)
+            elif path == 'fft':
+                self._used_winograd = False
+                self._used_fft = True
+                return self.fft_conv2d_forward(x, W, b)
+            elif path == 'gemm':
+                self._used_winograd = False
+                self._used_fft = False
+                return self.gemm_conv2d_forward(x, W, b)
+            else:
+                self._used_winograd = False
+                self._used_fft = False
+                # 回退到原本基于 im2col + tensordot 的标准卷积
+                return self.im2col_conv2d_forward(x, W, b)
 
 
 
@@ -1264,7 +1267,8 @@ class Conv2d(Function):
             return as_Tensor(gx), as_Tensor(gW), as_Tensor(gb) if gb is not None else None
         if getattr(self, '_used_winograd', False):
             self._used_winograd_backward = True
-            return self.winograd_conv2d_backward(gys, x, W, b)
+            with nvtx_range("conv2d/backward/winograd"):
+                return self.winograd_conv2d_backward(gys, x, W, b)
 
         self._used_winograd_backward = False
 

@@ -1,4 +1,5 @@
 from ..base import Tensor,Parameter
+from .._nvtx import nvtx_annotate
 from ..utils import StateDict
 from ..base.functions import to_xp, get_array_module
 import numpy as np
@@ -132,6 +133,7 @@ class SGD(Optimizer):
                  l2_lambda: float = 0.0, l1_lambda: float = 0.0):
         super().__init__(params, lr, l2_lambda, l1_lambda)
 
+    @nvtx_annotate("nn/optimizer:SGD")
     def step(self):
         for param in self.params:
             if param.grad is None:
@@ -161,6 +163,7 @@ class MomentumSGD(Optimizer):
         if V_KEY not in self._state:
             self._state[V_KEY] = {}
 
+    @nvtx_annotate("nn/optimizer:MomentumSGD")
     def step(self):
         _lr, _m = self._state[LR_KEY], self._state[M_KEY]
         _vdict = self._state[V_KEY]
@@ -216,6 +219,7 @@ class Adam(Optimizer):
         if T_KEY not in self._state:
             self._state[T_KEY] = 0
 
+    @nvtx_annotate("nn/optimizer:Adam")
     def step(self):
         _lr, _b1, _b2, _eps = self._state[LR_KEY], self._state[BETA1_KEY], self._state[BETA2_KEY], self._state[EPS_KEY]
         _vdict = self._state[V_KEY]

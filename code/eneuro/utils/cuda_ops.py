@@ -36,6 +36,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
+from eneuro._nvtx import nvtx_annotate
 from eneuro.utils.dev_memory import DeviceBuffer, cai_ptr
 
 try:
@@ -261,6 +262,7 @@ class CudaOps:
         return [s.lib for s in self.ops if s.lib not in self._libs]
 
     # ---- host 版：主机指针 ----
+    @nvtx_annotate("cuda/legacy/host")
     def host(self, spec: OpSpec | str, a: np.ndarray, b: Optional[np.ndarray] = None,
              out: Optional[np.ndarray] = None, scalar: Optional[float] = None):
         spec = get_op(spec) if isinstance(spec, str) else spec
@@ -284,6 +286,7 @@ class CudaOps:
         return None
 
     # ---- dev 版：设备指针，零拷贝 ----
+    @nvtx_annotate("cuda/legacy/device")
     def dev(self, spec: OpSpec | str, a: Any, b: Any = None, out: Any = None,
             scalar: Optional[float] = None, stream: Any = None, d_out: Any = None):
         """归约类算子请传 d_out（常驻的 1 元素 float32 显存），结果写在其中。"""

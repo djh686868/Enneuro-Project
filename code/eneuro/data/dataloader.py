@@ -4,17 +4,26 @@ from concurrent.futures import ThreadPoolExecutor
 from operator import index
 
 from .dataset import Dataset
+from .._nvtx import nvtx_annotate, nvtx_enabled, nvtx_range, nvtx_scope
 from ..base import Tensor, as_Tensor
 from ..base.core import get_array_module
 
 
+@nvtx_annotate("data/load_batch")
 def _load_batch(dataset, indices, *, prefetch=False):
-    samples, targets = zip(*(dataset[i] for i in indices))
-    if any(target is None for target in targets):
-        if not all(target is None for target in targets):
-            raise ValueError("Cannot batch labeled and unlabeled samples together")
-        return _stack(samples, prefetch), None
-    return _stack(samples, prefetch), _stack(targets, prefetch)
+    with nvtx_range("data/read_batch"):
+        samples, targets = zip(*(dataset[i] for i in indices))
+    with nvtx_range("data/collate"):
+        if any(target is None for target in targets):
+            if not all(target is None for target in targets):
+                raise ValueError("Cannot batch labeled and unlabeled samples together")
+            return _stack(samples, prefetch), None
+        return _stack(samples, prefetch), _stack(targets, prefetch)
+
+
+def _prefetch_batch(dataset, indices, nvtx):
+    with nvtx_scope(nvtx):
+        return _load_batch(dataset, indices, prefetch=True)
 
 
 def _stack(values, prefetch):
@@ -25,7 +34,7 @@ def _stack(values, prefetch):
         batch = as_Tensor(xp.stack(values))
     if prefetch and batch.device != 'cpu':
         # A completed Python future can still have pending work on its CUDA stream.
-        with batch.data.device:
+        with nvtx_range("data/prefetch_cuda_wait"), batch.data.device:
             get_array_module(batch).cuda.get_current_stream().synchronize()
     return batch
 
@@ -39,6 +48,7 @@ class _AsyncLoaderIter:
         self._dataset = dataset
         self._batches = batches
         self._total_batches = total_batches
+        self._nvtx = nvtx_enabled()
         self._pending = deque()
         self._executor = ThreadPoolExecutor(
             max_workers=num_workers, thread_name_prefix="EnNeuro-DataLoader"
@@ -53,7 +63,7 @@ class _AsyncLoaderIter:
     def _submit_next(self):
         indices = next(self._batches, None)
         if indices is not None:
-            future = self._executor.submit(_load_batch, self._dataset, indices, prefetch=True)
+            future = self._executor.submit(_prefetch_batch, self._dataset, indices, self._nvtx)
             self._pending.append(future)
 
     def __iter__(self):
@@ -67,7 +77,8 @@ class _AsyncLoaderIter:
             self.close()
             raise StopIteration
         try:
-            batch = self._pending.popleft().result()
+            with nvtx_range("data/prefetch_wait"):
+                batch = self._pending.popleft().result()
             self._submit_next()
             if not self._pending:
                 self.close()
@@ -113,6 +124,7 @@ class DataLoader:
         if self.num_workers and self.prefetch_factor < 1:
             raise ValueError("prefetch_factor must be positive when using workers")
 
+    @nvtx_annotate("data/prepare_iterator")
     def __iter__(self):
         indices = range(len(self.dataset))
         if self.shuffle:

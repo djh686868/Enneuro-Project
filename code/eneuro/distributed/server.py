@@ -5,6 +5,7 @@ import socketserver
 import threading
 import time
 
+from .._nvtx import nvtx_annotate, nvtx_enabled, nvtx_range, nvtx_scope
 from .aggregator import aggregate
 from .monitor import Monitor
 from .protocol import recv_message, send_message
@@ -72,6 +73,7 @@ class ServerState:
             return {'type': 'SHUTDOWN_ACK'}, {}
         raise ValueError(f'unknown message type: {kind}')
 
+    @nvtx_annotate("distributed/ps_submit_gradients")
     def _push(self, message, gradients):
         rank, step = message.get('worker_id'), message.get('step_id')
         count, version = message.get('sample_count'), message.get('model_version')
@@ -97,10 +99,11 @@ class ServerState:
             if len(self.pending) == self.world_size:
                 try:
                     tick = time.perf_counter_ns()
-                    averaged = aggregate([self.pending[r] for r in sorted(self.pending)], self.shapes)
-                    install_gradients(self.model, averaged)
-                    self.optimizer.step()
-                    self.model.cleargrads()
+                    with nvtx_range("distributed/ps_aggregate_update"):
+                        averaged = aggregate([self.pending[r] for r in sorted(self.pending)], self.shapes)
+                        install_gradients(self.model, averaged)
+                        self.optimizer.step()
+                        self.model.cleargrads()
                     self.pending.clear()
                     self.version += 1
                     if self.last_update is not None:
@@ -113,13 +116,14 @@ class ServerState:
                     raise
             else:
                 deadline = time.monotonic() + self.timeout
-                while self.version == version and not self.failure:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.failure = f'barrier timeout at step {step}'
-                        self.condition.notify_all()
-                        break
-                    self.condition.wait(remaining)
+                with nvtx_range("distributed/ps_barrier_wait"):
+                    while self.version == version and not self.failure:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self.failure = f'barrier timeout at step {step}'
+                            self.condition.notify_all()
+                            break
+                        self.condition.wait(remaining)
                 if self.failure:
                     raise RuntimeError(self.failure)
             waited = (time.perf_counter_ns() - start) / 1e6
@@ -129,6 +133,10 @@ class ServerState:
 
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        with nvtx_scope(self.server.nvtx):
+            self._handle_requests()
+
+    def _handle_requests(self):
         while True:
             try:
                 message, arrays, _ = recv_message(self.request)
@@ -160,6 +168,7 @@ class _TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     request_queue_size = 128
 
 
+@nvtx_annotate("distributed/ps_server")
 def run_server(model_factory, optimizer_factory, config, ready, errors, bound_port=None, last_update=None):
     try:
         import numpy as np
@@ -172,6 +181,7 @@ def run_server(model_factory, optimizer_factory, config, ready, errors, bound_po
         state = ServerState(model, optimizer, config.world_size, config.timeout_s, monitor, last_update)
         with _TCPServer((config.host, config.port), _Handler) as server:
             server.state = state
+            server.nvtx = nvtx_enabled()
             if bound_port is not None:
                 bound_port.value = server.server_address[1]
             ready.set()

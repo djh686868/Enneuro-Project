@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
@@ -11,8 +10,10 @@ from typing import Any
 
 import numpy as np
 
+from .._nvtx import nvtx_range
 from ..profiling import current_profile
 from ..profiling.cuda import cuda_device_name
+from ._profiling import profile_span
 from .protocol import TrialResult
 
 
@@ -60,7 +61,7 @@ class CudaMNISTExecutor:
         for inputs, labels in ((x_train, y_train), (x_val, y_val), (x_test, y_test)):
             if inputs.shape[1:] != (1, 28, 28) or labels.shape != (len(inputs),) or not len(inputs):
                 raise ValueError("MNIST splits must be non-empty NCHW (N, 1, 28, 28) with N labels")
-        with cp.cuda.Device(device_id):
+        with nvtx_range("automl/mnist_data_to_device"), cp.cuda.Device(device_id):
             self._train = (cp.asarray(x_train, dtype=cp.float32), cp.asarray(y_train, dtype=cp.int32))
             self._validation = (cp.asarray(x_val, dtype=cp.float32), cp.asarray(y_val, dtype=cp.int32))
         # 测试数据到外层评分阶段才复制到显存。
@@ -125,17 +126,17 @@ class CudaMNISTExecutor:
         try:
             dispatch.set_backend(self.backend)
             with cp.cuda.Device(self.device_id):
-                with profile.span("automl.refit_data", cuda=True) if profile is not None else nullcontext():
+                with profile_span(profile, "automl.refit_data", cuda=True):
                     development = tuple(cp.concatenate((a, b)) for a, b in zip(self._train, self._validation))
                 model, optimizer, losses, _ = self._fit(config, development, on_epoch=on_epoch)
                 images, labels = self._test
-                with profile.span("automl.test", cuda=True) if profile is not None else nullcontext():
+                with profile_span(profile, "automl.test", cuda=True):
                     test = (cp.asarray(images, dtype=cp.float32), cp.asarray(labels, dtype=cp.int32))
                     accuracy = self._accuracy(model, test, deadline=None)
                 if checkpoint is not None:
                     from eneuro.utils.serializer import Serializer
 
-                    with profile.span("automl.checkpoint") if profile is not None else nullcontext():
+                    with profile_span(profile, "automl.checkpoint"):
                         Serializer.save_checkpoint_binary(model, optimizer, self.epochs, checkpoint)
         finally:
             dispatch.set_backend(previous)
@@ -192,19 +193,24 @@ class CudaMNISTExecutor:
                     _check_deadline(deadline)
                     order = cp.asarray(rng.permutation(len(images)))
                     total_loss = 0.0
-                    train_span = profile.span("train", cuda=True) if profile is not None else nullcontext()
+                    train_span = profile_span(profile, "train", cuda=True)
                     with train_span, Config.using_config("train", True), Config.using_config("enable_backprop", True):
                         for start in range(0, len(images), batch_size):
                             _check_deadline(deadline)
-                            indices = order[start:start + batch_size]
-                            xb = Tensor(images[indices], device="cuda")
-                            yb = Tensor(labels[indices], device="cuda")
+                            with nvtx_range("automl/mnist_batch_gather"):
+                                indices = order[start:start + batch_size]
+                                xb = Tensor(images[indices], device="cuda")
+                                yb = Tensor(labels[indices], device="cuda")
                             model.cleargrads()
-                            loss = CrossEntropyLoss()(model(xb), yb)
-                            loss.backward()
-                            optimizer.step()
+                            with nvtx_range("automl/mnist_forward_loss"):
+                                loss = CrossEntropyLoss()(model(xb), yb)
+                            with nvtx_range("automl/mnist_backward"):
+                                loss.backward()
+                            with nvtx_range("automl/mnist_optimizer"):
+                                optimizer.step()
                             # 取损失标量会同步本批 GPU 操作，截止时间不会积压多个批次。
-                            value = float(loss.data.item())
+                            with nvtx_range("automl/mnist_loss_readback"):
+                                value = float(loss.data.item())
                             if not isfinite(value):
                                 raise _NonFiniteTrial("CUDA MNIST loss is not finite")
                             total_loss += value * len(indices)
@@ -216,7 +222,7 @@ class CudaMNISTExecutor:
                     losses.append(total_loss / len(images))
                     accuracy = None
                     if validation is not None:
-                        with profile.span("validation", cuda=True) if profile is not None else nullcontext():
+                        with profile_span(profile, "validation", cuda=True):
                             accuracy = self._accuracy(model, validation, deadline=deadline)
                         if profile is not None:
                             profile.count("validation_samples", len(validation[0]))
@@ -233,7 +239,7 @@ class CudaMNISTExecutor:
                 if checkpoint is not None:
                     from eneuro.utils.serializer import Serializer
 
-                    with profile.span("automl.checkpoint") if profile is not None else nullcontext():
+                    with profile_span(profile, "automl.checkpoint"):
                         Serializer.save_checkpoint_binary(model, optimizer, len(losses), checkpoint)
                 return model, optimizer, losses, accuracies
         except (_SearchDeadline, _NonFiniteTrial) as exc:
@@ -252,10 +258,12 @@ class CudaMNISTExecutor:
             for start in range(0, len(images), 256):
                 _check_deadline(deadline)
                 batch = images[start:start + 256]
-                logits = model(Tensor(batch, device="cuda")).data
+                with nvtx_range("automl/mnist_score_forward"):
+                    logits = model(Tensor(batch, device="cuda")).data
                 # CUDA 上计算统计量，每批只把一个计数传回主机。非有限输出视为失败。
-                count = cp.count_nonzero(logits.argmax(axis=1) == labels[start:start + len(batch)])
-                value = int(cp.where(cp.isfinite(logits).all(), count, -1).item())
+                with nvtx_range("automl/mnist_score_metrics"):
+                    count = cp.count_nonzero(logits.argmax(axis=1) == labels[start:start + len(batch)])
+                    value = int(cp.where(cp.isfinite(logits).all(), count, -1).item())
                 if value < 0:
                     raise _NonFiniteTrial("CUDA MNIST logits are not finite")
                 correct += value

@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 import numpy as np
 
+from ..._nvtx import nvtx_annotate, nvtx_range
+
 try:
     import cupy as cp
 except Exception:  # pragma: no cover
@@ -87,7 +89,8 @@ def is_available(backend="rawmodule"):
         return False
     if backend in ("rawmodule", "auto"):
         try:
-            module(_SRC).get_function("relu_f32")
+            with nvtx_range("cuda/rawmodule/load_kernel"):
+                module(_SRC).get_function("relu_f32")
         except Exception:
             return False
         return True
@@ -107,9 +110,11 @@ def _call(name, args, n):
     # 缓存在进程内，避免每种算子重复编译相同源码。
     kernel = _FUNCTIONS.get(name)
     if kernel is None:
-        kernel = module(_SRC).get_function(name)
+        with nvtx_range("cuda/rawmodule/load_kernel"):
+            kernel = module(_SRC).get_function(name)
         _FUNCTIONS[name] = kernel
-    kernel(((int(n)+255)//256,), (256,), args)
+    with nvtx_range(f"cuda/rawmodule/{name}"):
+        kernel(((int(n)+255)//256,), (256,), args)
     _LAUNCH_COUNTS[name] = _LAUNCH_COUNTS.get(name, 0) + 1
 
 
@@ -120,9 +125,11 @@ def _call_extra(name, args, n):
     if kernel is None:
         if not _EXTRA_SRC:
             raise RuntimeError("extra CUDA source is unavailable")
-        kernel = module(_EXTRA_SRC).get_function(name)
+        with nvtx_range("cuda/rawmodule/load_kernel"):
+            kernel = module(_EXTRA_SRC).get_function(name)
         _EXTRA_FUNCTIONS[name] = kernel
-    kernel(((int(n)+255)//256,), (256,), args)
+    with nvtx_range(f"cuda/rawmodule/{name}"):
+        kernel(((int(n)+255)//256,), (256,), args)
     _LAUNCH_COUNTS[name] = _LAUNCH_COUNTS.get(name, 0) + 1
 
 
@@ -132,7 +139,8 @@ def _unary(x, name, fallback):
     if (not _raw_enabled() or x.dtype != cp.float32 or x.size == 0
             or int(x.size) > _RAW_CUSTOM_ELEMENTWISE_MAX_SIZE):
         _LAST.update(actual_backend="cupy", fallback_reason="backend_or_dtype")
-        return fallback(x)
+        with nvtx_range(f"cuda/cupy/{name}"):
+            return fallback(x)
     try:
         # CuPy promotes scalars to shape (1,) in ascontiguousarray.
         # Allocate from the logical shape, then pack only the kernel inputs.
@@ -144,7 +152,8 @@ def _unary(x, name, fallback):
         _LAST.update(actual_backend="cupy", fallback_reason="kernel_error", last_error=repr(exc))
         if _BACKEND == "rawmodule":
             raise
-        return fallback(x)
+        with nvtx_range(f"cuda/cupy/{name}"):
+            return fallback(x)
 
 
 def _binary(a, b, name, fallback):
@@ -153,7 +162,8 @@ def _binary(a, b, name, fallback):
             or a.shape != b.shape or a.size == 0
             or int(a.size) > _RAW_CUSTOM_ELEMENTWISE_MAX_SIZE):
         _LAST.update(actual_backend="cupy", fallback_reason="backend_dtype_or_broadcast")
-        return fallback(a, b)
+        with nvtx_range(f"cuda/cupy/{name}"):
+            return fallback(a, b)
     try:
         y = cp.empty(a.shape, dtype=a.dtype)
         _call(name, (cp.ascontiguousarray(a), cp.ascontiguousarray(b), y,
@@ -164,7 +174,8 @@ def _binary(a, b, name, fallback):
         _LAST.update(actual_backend="cupy", fallback_reason="kernel_error", last_error=repr(exc))
         if _BACKEND == "rawmodule":
             raise
-        return fallback(a, b)
+        with nvtx_range(f"cuda/cupy/{name}"):
+            return fallback(a, b)
 
 
 def add_forward(a,b): return _binary(a,b,"add_f32",lambda x,y:x+y)
@@ -176,6 +187,7 @@ def exp_forward(x): return _unary(x,"exp_f32",cp.exp)
 def log_forward(x): return _unary(x,"log_f32",cp.log)
 def sigmoid_forward(x): return _unary(x,"sigmoid_f32",lambda a:cp.tanh(a*.5)*.5+.5)
 
+@nvtx_annotate("cuda/dispatch/bias_add_forward")
 def bias_add_forward(x, bias):
     """Add a channel/feature bias to (N,C), (N,C,H,W), or matching arrays."""
     # NCHW 中 s=H*W，二维 Linear 中 s=1；kernel 用 (i/s)%C 找到当前通道。
@@ -201,6 +213,7 @@ def bias_add_forward(x, bias):
         if _BACKEND == "rawmodule": raise
         return x + bias.reshape((1, c) if x.ndim == 2 else (1, c, 1, 1))
 
+@nvtx_annotate("cuda/dispatch/pow_forward")
 def pow_forward(x, exponent):
     if (not _raw_enabled() or x.dtype != cp.float32
             or not np.isscalar(exponent)
@@ -216,6 +229,7 @@ def pow_forward(x, exponent):
         return cp.power(x, exponent)
 
 def relu_forward(x): return _unary(x,"relu_f32",lambda a:cp.maximum(a,0))
+@nvtx_annotate("cuda/dispatch/relu_backward")
 def relu_backward(x,gy):
     if (not _raw_enabled() or x.dtype != cp.float32 or gy.dtype != cp.float32
             or x.shape != gy.shape
@@ -230,6 +244,7 @@ def relu_backward(x,gy):
         if _BACKEND == "rawmodule": raise
         return gy*(x>0)
 
+@nvtx_annotate("cuda/dispatch/im2col_forward")
 def im2col_forward(x,kernel,stride=1,pad=0,dilation=1,to_matrix=True):
     # 每个线程负责一个 (N,OH,OW,C,KH,KW) 位置；越界采样按当前框架约定填 0。
     kh,kw=(int(kernel),int(kernel)) if np.isscalar(kernel) else tuple(map(int,kernel)); sh,sw=(int(stride),int(stride)) if np.isscalar(stride) else tuple(map(int,stride)); ph,pw=(int(pad),int(pad)) if np.isscalar(pad) else tuple(map(int,pad)); dh,dw=(int(dilation),int(dilation)) if np.isscalar(dilation) else tuple(map(int,dilation))
@@ -260,13 +275,14 @@ def _vectorized_conv2d_forward(x, w, b, stride, pad, dilation, standard_3x3):
     # measuring the actual shape.  That silent path mismatch explains much of
     # the RawModule slowdown on full DonkeyCar batches.
     path = fn._get_forward_path(x, w, b)
-    if path == "winograd":
-        return fn.winograd_conv2d_forward(x, w, b)
-    if path == "fft":
-        return fn.fft_conv2d_forward(x, w, b)
-    if path == "gemm":
-        return fn.gemm_conv2d_forward(x, w, b)
-    return fn.im2col_conv2d_forward(x, w, b)
+    with nvtx_range(f"conv2d/forward/{path}"):
+        if path == "winograd":
+            return fn.winograd_conv2d_forward(x, w, b)
+        if path == "fft":
+            return fn.fft_conv2d_forward(x, w, b)
+        if path == "gemm":
+            return fn.gemm_conv2d_forward(x, w, b)
+        return fn.im2col_conv2d_forward(x, w, b)
 
 def _check_conv2d_input(x, w):
     if x.ndim != 4 or w.ndim != 4:
@@ -275,6 +291,7 @@ def _check_conv2d_input(x, w):
         raise ValueError(f"input has {x.shape[1]} channels but weights expect {w.shape[1]}")
 
 
+@nvtx_annotate("cuda/dispatch/conv2d_forward")
 def conv2d_forward(x,w,b=None,stride=1,pad=0,dilation=1):
     # 小张量的标准 3x3 卷积走 CUDA C Winograd；大张量复用 CuPy 的
     # 形状选择（FFT/GEMM/im2col/向量化 Winograd），避免低占用 kernel。
@@ -300,6 +317,7 @@ def conv2d_forward(x,w,b=None,stride=1,pad=0,dilation=1):
     col=im2col_forward(x,w.shape[2:],(sh,sw),(ph,pw),(dh,dw),True)
     y=col.dot(cp.ascontiguousarray(w).reshape(w.shape[0],-1).T); y=y.reshape(n,oh,ow,w.shape[0]).transpose(0,3,1,2); return bias_add_forward(y, b) if b is not None else y
 
+@nvtx_annotate("cuda/dispatch/winograd_conv2d_forward")
 def winograd_conv2d_forward(x, w, b=None):
     """CUDA C Winograd F(2x2,3x3) forward; inputs are contiguous float32 NCHW."""
     _check_conv2d_input(x, w)
@@ -316,6 +334,7 @@ def winograd_conv2d_forward(x, w, b=None):
     _LAST.update(actual_backend="rawmodule", fallback_reason=None, last_error=None)
     return bias_add_forward(y, b) if b is not None else y
 
+@nvtx_annotate("cuda/dispatch/batchnorm_forward")
 def batchnorm_forward(x, mean, var, gamma, beta, eps=1e-5):
     """Normalize NCHW float32 data with a CUDA C elementwise kernel."""
     n, c, h, w = x.shape
@@ -337,6 +356,7 @@ def batchnorm_forward(x, mean, var, gamma, beta, eps=1e-5):
     ), x.size)
     return y
 
+@nvtx_annotate("cuda/dispatch/batchnorm_backward")
 def batchnorm_backward(x, gy, mean, var, gamma, eps=1e-5):
     """BatchNorm backward with CuPy channel reductions and CUDA C gx kernel."""
     if gy.shape != x.shape:
@@ -368,12 +388,14 @@ def batchnorm_backward(x, gy, mean, var, gamma, eps=1e-5):
             (m*gy-gbeta.reshape(1,c,1,1)-xhat*ggamma.reshape(1,c,1,1))/m)
     return gx, ggamma, gbeta
 
+@nvtx_annotate("cuda/dispatch/global_average_pool_forward")
 def global_average_pool_forward(x):
     if (not _raw_enabled() or x.dtype != cp.float32
             or int(x.size) > _RAW_CUSTOM_ELEMENTWISE_MAX_SIZE):
         return x.mean(axis=(2,3), keepdims=True)
     n,c,h,w=map(int,x.shape); y=cp.empty((n,c),dtype=x.dtype); _call_extra("global_avg_fwd_f32", (cp.ascontiguousarray(x), y, np.int64(n), np.int64(c), np.int64(h*w)), n*c); return y.reshape(n,c,1,1)
 
+@nvtx_annotate("cuda/dispatch/global_average_pool_backward")
 def global_average_pool_backward(gy, input_shape):
     n,c,h,w=map(int,input_shape); spatial=h*w
     if (not _raw_enabled() or gy.dtype != cp.float32
@@ -387,6 +409,7 @@ def global_average_pool_backward(gy, input_shape):
         return cp.broadcast_to(gy, input_shape) / scale
     gx=cp.empty(input_shape,dtype=gy.dtype); _call_extra("global_avg_bwd_f32", (cp.ascontiguousarray(gy).reshape(n,c), gx, np.int64(n), np.int64(c), np.int64(spatial)), n*c*spatial); return gx
 
+@nvtx_annotate("cuda/dispatch/conv2d_backward")
 def conv2d_backward(gy, x, w, b=None, stride=1, pad=0, dilation=1):
     """反向阶段复用 GPU im2col 和 CuPy/cuBLAS GEMM 计算 gW、gb。"""
     n,c,h,wi=map(int,x.shape); oc,_,kh,kw=map(int,w.shape); sh,sw=(int(stride),)*2 if np.isscalar(stride) else tuple(map(int,stride)); ph,pw=(int(pad),)*2 if np.isscalar(pad) else tuple(map(int,pad)); oh,ow=map(int,gy.shape[2:])
@@ -460,6 +483,7 @@ def conv2d_backward(gy, x, w, b=None, stride=1, pad=0, dilation=1):
     gb = gy.sum(axis=(0, 2, 3)) if b is not None else None
     return gx, gw, gb
 
+@nvtx_annotate("cuda/dispatch/maxpool_forward")
 def maxpool_forward(x,kernel,stride=1,pad=0):
     # pool kernel 保存窗口内首次出现的最大值索引，保证与 NumPy/CuPy argmax 的
     # tie-break 一致；padding 使用 0，与现有 im2col_array 基线保持一致。
@@ -471,6 +495,7 @@ def maxpool_forward(x,kernel,stride=1,pad=0):
         col=im2col_array(x,(kh,kw),(sh,sw),(ph,pw),False,xp=cp).reshape(n,c,kh*kw,oh,ow); return col.max(2),col.argmax(2).astype(cp.int64)
     y=cp.empty((n,c,oh,ow),dtype=x.dtype); idx=cp.empty((n,c,oh,ow),dtype=cp.int64); _call("pool_f32",(cp.ascontiguousarray(x),y,idx,n,c,h,w,kh,kw,oh,ow,sh,sw,ph,pw),y.size); return y,idx
 
+@nvtx_annotate("cuda/dispatch/maxpool_backward")
 def maxpool_backward(gy,indexes,input_shape,kernel,stride=1,pad=0):
     # float32/int64 路径由 pool_bwd_f32 按 forward 保存的 kh*KW+kw 索引
     # scatter-add；重叠窗口用 atomicAdd 累加。其他 dtype 保留 CuPy 回退。
