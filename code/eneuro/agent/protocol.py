@@ -155,6 +155,7 @@ class SearchResult:
     seed: int
     profiling: dict[str, Any] | None = None
     pruner: dict[str, Any] | None = None
+    experts: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """将汇总结果展开为 JSON 兼容结构。"""
@@ -169,4 +170,6 @@ class SearchResult:
             result["profiling"] = self.profiling
         if self.pruner is not None:
             result["pruner"] = dict(self.pruner)
+        if self.experts is not None:
+            result["experts"] = self.experts
         return result

@@ -16,6 +16,10 @@
 from .executors import MNISTExecutor, SyntheticObjectiveExecutor, make_tiny_mnist
 # 车辆数据执行器按需读取本地 JPEG。
 from .car_executor import CarBehavioralCloningExecutor, SteeringDataset, read_steering_rows
+from .critic import CriticDecision, TrialCritic, TrialEvidence
+from .events import EventListener, ExperimentEvent, publish_event
+from .expert_advisor import ExpertAdvisor
+from .experts import EXPERT_IDS, ExpertFeedback, read_expert_report
 # 报告器和协议对象是上层编排代码最常使用的公共 API。
 from .logger import EventLogger, JSONReporter
 from .protocol import AgentEvent, Executor, ProgressExecutor, SearchResult, SearchSpace, TrialResult
@@ -32,4 +36,6 @@ __all__ = [
     "GP_KERNELS", "DEFAULT_GP_KERNEL",
     "CarBehavioralCloningExecutor", "SteeringDataset", "read_steering_rows",
     "MedianPruner", "ProgressExecutor",
+    "CriticDecision", "TrialCritic", "TrialEvidence", "EventListener", "ExperimentEvent", "publish_event",
+    "EXPERT_IDS", "ExpertAdvisor", "ExpertFeedback", "read_expert_report",
 ]

@@ -66,14 +66,25 @@ class CudaMNISTExecutor:
         # 测试数据到外层评分阶段才复制到显存。
         self._test = (x_test, y_test)
 
+    def verification_protocol(self) -> dict[str, Any]:
+        """报告执行器实际使用的划分规模、目标与训练设置。"""
+        return {
+            "model": "EnNeuro LeNet", "device": self.device_name, "device_id": self.device_id,
+            "backend": self.backend, "epochs": self.epochs, "training_seed": self.seed,
+            "train_samples": len(self._train[0]), "val_samples": len(self._validation[0]),
+            "test_samples": len(self._test[0]), "objective": "validation_error_rate",
+            "test_metric": "test_accuracy",
+        }
+
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
                 on_epoch: Callable[[int, float, float], None] | None = None,
-                report_progress: Callable[[int, float], bool] | None = None) -> TrialResult:
-        """用验证错误率评分，并在完整验证后检查搜索是否要剪枝。"""
+                report_progress: Callable[[int, float], bool] | None = None,
+                checkpoint: str | Path | None = None) -> TrialResult:
+        """用验证错误率评分，可保存本候选最后一个已验证轮次的检查点。"""
         try:
             _, _, losses, accuracies = self._fit(
                 config, self._train, validation=self._validation, deadline=deadline, on_epoch=on_epoch,
-                report_progress=report_progress,
+                report_progress=report_progress, checkpoint=checkpoint,
             )
         except _SearchDeadline as exc:
             return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
@@ -88,15 +99,19 @@ class CudaMNISTExecutor:
             "train_loss": losses[-1], "epoch_train_loss": losses,
             "epoch_val_accuracy": accuracies, "epochs_completed": len(losses),
         }
+        if checkpoint is not None:
+            metrics["checkpoint"] = str(checkpoint)
         if len(losses) < self.epochs:
             return TrialResult(float("inf"), metrics, status="pruned")
         return TrialResult(1.0 - accuracy, metrics)
 
     def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
                               deadline: float | None = None,
-                              on_epoch: Callable[[int, float, float], None] | None = None) -> TrialResult:
+                              on_epoch: Callable[[int, float, float], None] | None = None,
+                              checkpoint: str | Path | None = None) -> TrialResult:
         """把每轮验证错误率交给搜索器，并接收该轮的剪枝决定。"""
-        return self.execute(config, deadline=deadline, on_epoch=on_epoch, report_progress=report_progress)
+        return self.execute(config, deadline=deadline, on_epoch=on_epoch,
+                            report_progress=report_progress, checkpoint=checkpoint)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
@@ -132,7 +147,8 @@ class CudaMNISTExecutor:
             "checkpoint": str(checkpoint) if checkpoint is not None else None,
         }
 
-    def _fit(self, config, data, *, validation=None, deadline=None, on_epoch=None, report_progress=None):
+    def _fit(self, config, data, *, validation=None, deadline=None, on_epoch=None, report_progress=None,
+             checkpoint=None):
         cp = self._cp
         from eneuro.base import Config, Tensor
         from eneuro.base.cuda import dispatch
@@ -214,6 +230,11 @@ class CudaMNISTExecutor:
                         if should_prune and epoch < self.epochs:
                             break
                 _check_deadline(deadline)
+                if checkpoint is not None:
+                    from eneuro.utils.serializer import Serializer
+
+                    with profile.span("automl.checkpoint") if profile is not None else nullcontext():
+                        Serializer.save_checkpoint_binary(model, optimizer, len(losses), checkpoint)
                 return model, optimizer, losses, accuracies
         except (_SearchDeadline, _NonFiniteTrial) as exc:
             exc.epochs_completed = len(losses)

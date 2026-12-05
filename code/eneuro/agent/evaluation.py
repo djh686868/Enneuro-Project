@@ -13,6 +13,7 @@ import numpy as np
 
 from ..profiling import ProfileSession
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
+from .expert_advisor import ExpertAdvisor
 from .logger import EventLogger
 from .protocol import SearchResult, SearchSpace, TrialResult
 from .search import DEFAULT_GP_KERNEL, SEARCH_STRATEGIES, SequentialRandomSearch, _validate_gp_kernel, create_search
@@ -169,7 +170,8 @@ def _outer_score(executor: EvaluationExecutor, config: dict | None, metric: str,
 def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search_space: SearchSpace, *,
                    baseline_config: dict, n_trials: int, seed: int, runs: int,
                    output: str | Path, protocol: Mapping[str, Any], strategy: str = "random",
-                   gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None) -> SearchResult:
+                   gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None,
+                   expert_reports: Mapping[str, str | Path] | None = None) -> SearchResult:
     """每个种子用相同协议比较两种方法，先锁定各自配置，再做外层评估。"""
     if runs < 1:
         raise ValueError("runs must be positive")
@@ -194,8 +196,9 @@ def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search
             search_executor = executor_factory(run_seed)
             baseline_executor = executor_factory(run_seed)
             logger = EventLogger()
+            advisor = ExpertAdvisor(expert_reports, protocol, search_space, logger) if expert_reports else None
             agent = create_search(strategy, search_executor, search_space, n_trials=n_trials,
-                                  seed=run_seed, logger=logger, gp_kernel=gp_kernel)
+                                  seed=run_seed, logger=logger, gp_kernel=gp_kernel, expert_advisor=advisor)
             start = time.perf_counter()
             with profile_phase(profile, "automl.search", seed=run_seed, method=search_method):
                 result = agent.run()
@@ -215,6 +218,7 @@ def run_evaluation(executor_factory: Callable[[int], EvaluationExecutor], search
             # 此处才访问测试集。指标只写评估报告，不传回搜索器。
             records.append({
                 "seed": run_seed,
+                **({"experts": result.experts} if result.experts is not None else {}),
                 search_method: {
                     "trials": result.trials, "selected_config": result.best_config,
                     "search_elapsed_s": search_elapsed,

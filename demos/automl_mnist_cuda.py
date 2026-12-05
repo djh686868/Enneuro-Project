@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "code"))
 
 from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
+from eneuro.agent._cli import add_workflow_arguments, expert_reports_from_args, run_from_sources
 from eneuro.agent.mnist_cuda_executor import CudaMNISTExecutor
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
@@ -56,12 +57,15 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
         pruner=getattr(args, "pruner", "none"),
         profiling=profiling_from_args(args),
         record_progress=record_progress,
+        critic=getattr(args, "critic", False),
+        trigger=getattr(args, "trigger", None),
+        expert_reports=expert_reports_from_args(args),
         protocol={
             "data": str(args.data.resolve()), "model": "EnNeuro LeNet", "device": executor.device_name,
             "device_id": args.device_id, "backend": executor.backend, "epochs": args.epochs,
             "train_samples": args.train_samples, "val_samples": args.val_samples, "test_samples": args.test_samples,
             "split_seed": args.split_seed, "objective": "validation_error_rate",
-            "outer_split": "official_mnist_test",
+            "outer_split": "official_mnist_test", "test_metric": "test_accuracy", "training_seed": args.seed,
         },
         plot_ylabel="Best validation error (1 − accuracy)",
         format_validation=lambda error: f"准确率 {1.0 - error:.2%}",
@@ -91,7 +95,8 @@ def main() -> int:
     default_output = ROOT / "artifacts" / f"automl_mnist_cuda_{datetime.now():%Y%m%d_%H%M%S}"
     parser.add_argument("--output", type=Path, default=default_output, help="本次运行的新输出目录")
     add_profiling_arguments(parser)
-    return run(parser.parse_args())
+    add_workflow_arguments(parser)
+    return run_from_sources(parser, parser.parse_args(), run)
 
 
 if __name__ == "__main__":

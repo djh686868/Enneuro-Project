@@ -1,2 +1,17 @@
+# Core framework and image processing
 numpy
 opencv-python
+Pillow
+
+# Visualization, explainability, and data examples
+matplotlib
+pandas
+scipy
+seaborn
+
+# Web API and HTTP model serving
+fastapi>=0.100
+pydantic>=2,<3
+python-multipart
+requests
+uvicorn

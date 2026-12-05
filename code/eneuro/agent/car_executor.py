@@ -350,9 +350,24 @@ class CarBehavioralCloningExecutor:
     def target_normalization(self) -> dict | None:
         return self._normalized_targets[1]
 
+    def verification_protocol(self) -> dict[str, Any]:
+        """报告执行器实际使用的划分、回归口径与训练设置。"""
+        return {
+            "data": str(self.data_dir), "splits": self.split_metadata(),
+            "model": "ResNet18Regressor" if self.model == "resnet18" else "TinySteeringRegressor",
+            "device": self.device if self.device == "cpu" else self.device_name,
+            "device_id": self.device_id, "backend": self.backend, "image_size": list(self.image_size),
+            "epochs": self.epochs, "refit_epochs": self.refit_epochs, "training_seed": self.seed,
+            "max_samples": self.max_samples, "cameras": list(self.cameras),
+            "camera_correction": self.camera_correction,
+            "objective": "val_mse", "test_metric": "test_mse",
+            "target_names": list(self.target_names), "target_normalization": self.target_normalization(),
+        }
+
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
                 on_epoch: Callable[[int, float, float | None], None] | None = None,
-                report_progress: Callable[[int, float], bool] | None = None) -> TrialResult:
+                report_progress: Callable[[int, float], bool] | None = None,
+                checkpoint: str | Path | None = None) -> TrialResult:
         """执行车辆回归试验，超时或发散的结果不参与排名。"""
         try:
             _check_deadline(deadline)
@@ -360,7 +375,7 @@ class CarBehavioralCloningExecutor:
             with self._device_scope():
                 metrics = self._fit_and_score(
                     config, train, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
-                    report_progress=report_progress,
+                    report_progress=report_progress, checkpoint=checkpoint,
                 )
             if metrics["epochs_completed"] < self.epochs:
                 return TrialResult(float("inf"), metrics, status="pruned")
@@ -380,9 +395,11 @@ class CarBehavioralCloningExecutor:
 
     def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
                               deadline: float | None = None,
-                              on_epoch: Callable[[int, float, float | None], None] | None = None) -> TrialResult:
+                              on_epoch: Callable[[int, float, float | None], None] | None = None,
+                              checkpoint: str | Path | None = None) -> TrialResult:
         """在每轮结束时上报完整验证集的 MSE，并在下一轮开始前处理剪枝。"""
-        return self.execute(config, deadline=deadline, on_epoch=on_epoch, report_progress=report_progress)
+        return self.execute(config, deadline=deadline, on_epoch=on_epoch,
+                            report_progress=report_progress, checkpoint=checkpoint)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
@@ -471,6 +488,7 @@ class CarBehavioralCloningExecutor:
         epochs_completed = 0
         train_mse_by_epoch = []
         scores = None
+        validate_each_epoch = report_progress is not None or (split == "val" and checkpoint is not None)
         try:
             for epoch in range(1, epochs + 1):
                 _check_deadline(deadline)
@@ -483,12 +501,12 @@ class CarBehavioralCloningExecutor:
                 if not isfinite(train_mse):
                     raise _NonFiniteTrial("车辆训练损失出现非有限值")
                 train_mse_by_epoch.append(train_mse)
-                if report_progress is not None:
+                if validate_each_epoch:
                     scores = score()
                     if on_epoch is not None:
                         on_epoch(epoch, train_mse, scores[0])
                     _check_deadline(deadline)
-                    if report_progress(epoch, scores[0]) and epoch < epochs:
+                    if report_progress is not None and report_progress(epoch, scores[0]) and epoch < epochs:
                         break
                 elif on_epoch is not None and (split == "test" or epoch < epochs):
                     on_epoch(epoch, train_mse, None)
@@ -528,7 +546,8 @@ class CarBehavioralCloningExecutor:
             if normalization:
                 model_config["target_normalization"] = normalization
             with profile.span("automl.checkpoint") if profile is not None else nullcontext():
-                Serializer.save_checkpoint_binary(model, optimizer, epochs, checkpoint, model_config=model_config)
+                Serializer.save_checkpoint_binary(model, optimizer, epochs_completed, checkpoint,
+                                                  model_config=model_config)
             metrics["checkpoint"] = str(checkpoint)
         return metrics
 

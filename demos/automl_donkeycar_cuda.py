@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "code"))
 
 from eneuro.agent import SearchSpace
 from eneuro.agent._profiling import add_profiling_arguments, profiling_from_args
+from eneuro.agent._cli import add_workflow_arguments, expert_reports_from_args, run_from_sources
 from eneuro.agent.donkeycar_executor import DonkeyCarSteeringExecutor
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 from eneuro.agent.timed_search import run_timed_search
@@ -39,6 +40,7 @@ def main() -> int:
     default_output = ROOT / "artifacts" / f"automl_donkeycar_cuda_{datetime.now():%Y%m%d_%H%M%S}"
     parser.add_argument("--output", type=Path, default=default_output, help="本次运行的新输出目录")
     add_profiling_arguments(parser)
+    add_workflow_arguments(parser)
     args = parser.parse_args()
 
     budget_s = args.budget_minutes * 60
@@ -50,7 +52,7 @@ def main() -> int:
         parser.error("--trials 必须是正整数")
     if args.max_samples is not None and args.max_samples < 1:
         parser.error("--max-samples 必须是正整数")
-    return run(args)
+    return run_from_sources(parser, args, run)
 
 
 def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
@@ -77,11 +79,14 @@ def run(args: argparse.Namespace, *, record_progress: bool = False) -> int:
         profiling=profiling_from_args(args),
         pruner=getattr(args, "pruner", "none"),
         record_progress=record_progress,
+        critic=getattr(args, "critic", False),
+        trigger=getattr(args, "trigger", None),
+        expert_reports=expert_reports_from_args(args),
         protocol={
             "task": "donkeycar_steering", "data": str(executor.data_dir),
             "model": "ResNet18Regressor", "device": device_name, "device_id": args.device_id,
             "backend": executor.backend, "image_size": list(executor.image_size),
-            "epochs": args.epochs, "refit_epochs": args.refit_epochs,
+            "epochs": args.epochs, "refit_epochs": args.refit_epochs, "training_seed": args.seed,
             "max_samples": args.max_samples, "split_type": "grouped_contiguous_holdout_by_numeric_id",
             "split_ratios": {"train": 0.7, "validation": 0.15, "test": 0.15},
             "splits": splits, "objective": "val_mse", "test_metric": "test_mse",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
 from pathlib import Path
@@ -14,11 +14,15 @@ from typing import TextIO
 
 from ..profiling import ProfileSession
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
+from .critic import TrialCritic
 from .evaluation import _search_method, plot_anytime
+from .events import ExperimentEvent
+from .expert_advisor import ExpertAdvisor
 from .logger import EventLogger
 from .protocol import AgentEvent, SearchSpace, TrialResult
 from .pruner import MedianPruner, pruning_epochs, resolve_pruner
 from .search import DEFAULT_GP_KERNEL, _validate_gp_kernel, create_search
+from .verification import TrialVerification
 
 
 class _ConsoleLogger(EventLogger):
@@ -96,7 +100,9 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
                      format_epoch_validation: Callable[[float], str],
                      format_test: Callable[[dict], str], strategy: str = "random",
                      gp_kernel: str = DEFAULT_GP_KERNEL, profiling: Profiling = None,
-                     pruner: str | MedianPruner = "none", record_progress: bool = False) -> int:
+                     pruner: str | MedianPruner = "none", record_progress: bool = False,
+                     critic: TrialCritic | bool = False, trigger: ExperimentEvent | None = None,
+                     expert_reports: Mapping[str, str | Path] | None = None) -> int:
     """执行限时搜索，记录右连续阶梯曲线并独立重训获胜配置。"""
     if not isfinite(budget_s) or budget_s <= 0:
         raise ValueError("--budget-minutes 必须是正数")
@@ -106,7 +112,9 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
     if strategy == "beyesian":
         _validate_gp_kernel(gp_kernel)
     policy = resolve_pruner(pruner)
-    max_epochs = pruning_epochs(executor) if record_progress or policy is not None else None
+    if critic is True:
+        critic = TrialCritic(protocol)
+    max_epochs = pruning_epochs(executor) if record_progress or policy is not None or critic else None
 
     # 在计时前检查绘图依赖，运行后始终使用无窗口的 SVG 后端。
     import matplotlib
@@ -122,11 +130,11 @@ def run_timed_search(executor, space: SearchSpace, *, budget_s: float, trials: i
     ) as (profile, owned):
         status, report = _run_timed_search(
             executor, space, budget_s=budget_s, trials=trials, seed=seed, output=output,
-            protocol={**protocol, "matplotlib": matplotlib.__version__},
+            protocol=protocol, matplotlib_version=matplotlib.__version__,
             plot_ylabel=plot_ylabel, format_validation=format_validation,
             format_epoch_validation=format_epoch_validation, format_test=format_test,
             strategy=strategy, gp_kernel=gp_kernel, search_method=search_method, profile=profile,
-            pruner=policy, max_epochs=max_epochs,
+            pruner=policy, max_epochs=max_epochs, critic=critic, trigger=trigger, expert_reports=expert_reports,
         )
     if owned:
         report["profiling"] = profile_reference(profile, completed=True)
@@ -138,18 +146,34 @@ def _write_report(path: Path, report: dict) -> None:
     path.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
 
 
-def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protocol,
+def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protocol, matplotlib_version,
                       plot_ylabel, format_validation, format_epoch_validation, format_test,
-                      strategy, gp_kernel, search_method, profile, pruner, max_epochs):
+                      strategy, gp_kernel, search_method, profile, pruner, max_epochs, critic, trigger, expert_reports):
     interrupted = fatal_error = False
     with (output / "events.jsonl").open("w", encoding="utf-8") as stream:
         start = time.perf_counter()
         deadline = start + budget_s
         logger = _ConsoleLogger(stream, start, budget_s, format_validation)
         on_epoch = _show_epoch("搜索", start, format_epoch_validation, deadline, profile=profile)
+        if trigger is not None:
+            logger.emit("trigger", **trigger.to_dict())
+        advisor = ExpertAdvisor(expert_reports, protocol, space, logger) if expert_reports else None
+        verification = None
+        if critic:
+            verification = TrialVerification(critic, executor, output, protocol, logger, deadline, on_epoch)
 
         def execute(config, report_progress=None) -> TrialResult:
             nonlocal fatal_error
+            if verification is not None:
+                try:
+                    result = verification.execute(config, report_progress)
+                except OSError:
+                    # Archiving candidate evidence is part of the verification contract.
+                    fatal_error = True
+                    raise
+                if result.status == "completed":
+                    result.metrics["completion_elapsed_s"] = time.perf_counter() - start
+                return result
             try:
                 if report_progress is None:
                     result = executor.execute(config, deadline=deadline, on_epoch=on_epoch)
@@ -176,10 +200,10 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
         agent = create_search(
             strategy, search_executor, space, n_trials=trials, seed=seed, logger=logger,
             pruner=pruner if pruner is not None else "none", gp_kernel=gp_kernel,
-            record_progress=max_epochs is not None,
+            record_progress=max_epochs is not None, expert_advisor=advisor,
         )
         try:
-            search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error)
+            search = agent.run(should_stop=lambda: time.perf_counter() >= deadline or fatal_error, trigger=trigger)
         except KeyboardInterrupt:
             interrupted = True
             search = agent.result()
@@ -203,7 +227,7 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     report = {
         **search.to_dict(),
         "strategy": strategy,
-        "protocol": protocol,
+        "protocol": {**protocol, "matplotlib": matplotlib_version},
         "search": {"budget_s": budget_s, "elapsed_s": search_elapsed,
                    "max_trials": trials, "attempted_trials": attempts, "stop_reason": stop_reason},
         "anytime": {"axis": "elapsed_s", "points": points, "plot": plot_path.name if has_plot else None},
@@ -212,6 +236,10 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     }
     if strategy == "beyesian":
         report["gp_kernel"] = gp_kernel
+    if trigger is not None:
+        report["trigger"] = trigger.to_dict()
+    if verification is not None:
+        report["critic"] = verification.summary()
     report.setdefault("pruner", {"name": "none"})
     results = [trial["result"] for trial in search.trials]
     counts = Counter(result["status"] for result in results)

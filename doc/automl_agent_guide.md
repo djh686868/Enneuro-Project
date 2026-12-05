@@ -32,6 +32,64 @@ $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
 python -m pip install -r requirements-cuda.txt
 ```
 
+## 用实验事件启动调参并启用 Critic
+
+三个 CUDA 入口都接受 `--experiment-status` 和 `--event-inbox`。前者定时检查外部训练任务的 JSON 快照，后者接收训练任务或监控端追加的 JSONL 消息。消息格式如下。
+
+```json
+{"event_id":"train-42-loss-high","source":"trainer","type":"threshold","object":{"experiment_id":"train-42"},"summary":"validation loss crossed the threshold","artifacts":{"log":"train-42.jsonl"}}
+```
+
+训练端可用 `eneuro.agent.publish_event(inbox_path, message)` 推送。快照可用 `status` 表示同一个事件类型，建议采用写临时文件后替换的方式更新。监听器按 `event_id` 去重，状态保留到本次监听结束。同一次状态变化同时上报到两个入口时使用同一个 ID。默认只有 `anomaly` 和 `threshold` 触发搜索，`--event-types` 可配置其他类型。执行器、数据路径和预算都来自启动命令，事件中的配置或文件引用用于追溯。每次触发会在 `--output` 下建立独立运行目录，并把触发消息写入报告。
+
+`--critic` 为每个候选写入 `training.jsonl`、`validation.json` 和已完成轮次的检查点。Critic 读取证据，核对评估协议、指标、训练损失及采样到的显存占用。完成初检的候选用同一配置复跑一次，目标值须符合预设容差，复跑计入搜索墙钟预算。`critic_history.jsonl` 记录通过、早停或失败及其原因。失败时，`rollback` 事件指向上一组通过验证的配置和检查点。每个新候选仍按自身配置独立训练。
+
+在已激活 EnNeuro CUDA Python 环境的 PowerShell 中运行以下脚本。`-Dataset` 可选 `mnist`、`car` 或 `donkeycar`，各数据路径也可通过参数覆盖。脚本验证同一事件从两个入口上报时只触发一次，以及候选复跑、检查点和独立测试均成功。
+
+```powershell
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_course_cuda.ps1'
+```
+
+## 让主循环读取专业 Agent 的反馈
+
+CPU 和 CUDA 调参入口都接受 `--expert-report EXPERT=PATH`。每个专家配置一份本地产物。直接启动时读取已配置的专家，有外部触发时按事件来源、摘要和产物名称匹配专家。候选失败、超时或带原因早停后，主循环可重新查询相关专家。发生读取错误时，报告记录原因，搜索按当前策略继续。
+
+| 专家参数 | 读取的产物 | 主流程对反馈的处理 |
+| --- | --- | --- |
+| `gpu_monitor` | Profiling 的 JSON 摘要或 `.samples.jsonl` | 记录耗时最高的训练阶段。设备编号与名称都匹配且读取到的显存占用达到 90% 时，优先为一个后续候选选用搜索空间内更小的 batch size。 |
+| `operator_optimization` | M1-09 三方算子 benchmark CSV | 比较正确且后端可核验的同形状用例。有一致的 GPU 后端结果时，生成后续后端对照建议。 |
+| `ps_training` | PS 的 `results.csv` 或实验目录，附可选 loss 曲线 | 比较相同负载下的吞吐、通信占比及收敛情况，为后续带相同条件的 PS 实验提供 Worker 数建议。 |
+| `transfer_learning` | 同一协议、同种子的预训练与从零训练验证结果 JSON | 根据配对验证结果生成后续初始化建议。 |
+| `benchmark` | `report.json`、`evaluation.json` 或 Pruner `comparison.json` | 评估协议一致且候选仍在搜索空间内时，优先复验已完成的内层验证配置。当前结果由重新训练取得。 |
+
+`events.jsonl` 的 `expert_call` 记录专家开始读取的时机和原因，`expert_feedback` 记录证据来源与反馈，`expert_applied` 记录候选变更。运行报告的 `experts.follow_up_experiments` 保存后续实验建议。算子后端、PS Worker 数和初始化方式属于后续对照实验的条件。
+
+课堂演示可以用下面的脚本在终端实时看调用、反馈和建议采用过程。脚本用模拟试验触发实际的专家分派和报告读取，在 CPU 环境即可运行。
+
+```powershell
+python -u 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\demo_agent_experts_live.py'
+```
+
+迁移学习报告示例。`direction` 使用 `maximize` 或 `minimize`，`weights` 可选，用于记录权重标识。
+
+```json
+{
+  "protocol": {"dataset": "mnist", "model": "LeNet", "split": "fixed-val-v1", "epochs": 3,
+               "validation_metric": "accuracy", "direction": "maximize"},
+  "runs": [
+    {"initialization": "scratch", "seed": 42, "validation_value": 0.75},
+    {"initialization": "pretrained", "seed": 42, "validation_value": 0.79, "weights": "baseline-v1"}
+  ]
+}
+```
+
+这个 PowerShell 脚本先生成 MNIST 对照，再运行一次带五个专家的调参。省略 `-MnistData` 使用合成 MNIST 形状数据，省略 `-TransferReport` 使用配对格式示例。其他专家默认读取仓库已有实验产物。
+
+```powershell
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_experts.ps1' `
+    -MnistData 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\code\tests\testdata\MNIST_data\mnist.pkl'
+```
+
 ## 选择贝叶斯优化的 GP 核
 
 设置 `--strategy beyesian` 启用贝叶斯优化。默认核是 Matérn-5/2（`matern52`），也可以通过 `--gp-kernel` 选择 `matern12`、`matern32` 或 `rbf`。核选项适用于各 CPU 和 CUDA 训练入口。搜索先收集 5 个成功试验，最早从第 6 次试验开始根据 GP 选择超参数。
