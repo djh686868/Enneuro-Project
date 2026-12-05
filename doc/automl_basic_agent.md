@@ -67,10 +67,10 @@ python demos/automl_car_agent.py `
 （16 或 32）和优化器（Adam 或 SGD）。搜索按时间预算停止，每组训练
 10 轮后验证一次。最佳配置重新初始化，在完整开发集上训练 30 轮。
 
-24,108 张图像分为 19,284 张训练、2,412 张验证和 2,412 张外层测试。
 同一条驾驶记录的三路图像总是一起划分。外层测试固定为 CSV 末段，
 内层验证从开发集留出一段含刹车记录的连续路段。四个标签分别用内层
-训练集的均值和标准差标准化，以四项标准化验证 MSE 的平均值选择配置。
+训练集的均值和标准差标准化。默认按中心摄像头的验证转向 MSE 选参。
+如需复跑原有的四项标准化验证 MSE 协议，使用 `--selection normalized-mse`。
 
 RTX 4060 上一次全量搜索中，每组 3 轮的训练与验证用时约 290–469 秒。
 据此估算，每组 10 轮约需 16–26 分钟。搜索默认有 120 分钟预算，
@@ -81,11 +81,12 @@ RTX 4060 上一次全量搜索中，每组 3 轮的训练与验证用时约 290�
 $env:CUDA_PATH = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6'
 $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
 $env:CUPY_CACHE_DIR = Join-Path $PWD 'artifacts\automl_mnist_cuda_cupy_cache'
-& 'C:\Users\Administrator\.conda\envs\EnNeuro\python.exe' -X utf8 -u demos/automl_car_cuda.py `
-  --data-dir data --epochs 10 --refit-epochs 30 --budget-minutes 120
+python -X utf8 -u demos/automl_car_cuda.py `
+  --data-dir 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data' `
+  --epochs 10 --refit-epochs 30 --budget-minutes 120
 ```
 
-终端显示试验配置、每轮训练 MSE、候选验证 MSE 和剩余时间。搜索结束后，
+终端和训练日志显示试验配置、批次进度、每轮训练 MSE、候选验证 MSE 和剩余时间。搜索结束后，
 以最佳配置在训练和验证数据的并集上重训，完成后对外层留出集评分一次。
 启动时显示输出目录，其中包括墙钟时间阶梯图 `anytime.svg`、实时事件
 日志 `events.jsonl`、汇总 `report.json` 和重训 checkpoint。报告中的

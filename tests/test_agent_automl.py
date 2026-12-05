@@ -11,7 +11,7 @@ sys.path.insert(0, "code")
 
 from eneuro.agent import (EventLogger, MNISTExecutor, SearchSpace,
                           SequentialRandomSearch, SyntheticObjectiveExecutor, create_search)
-from eneuro.agent.car_executor import CarBehavioralCloningExecutor, read_steering_rows
+from eneuro.agent.car_executor import CarBehavioralCloningExecutor, SteeringDataset, read_steering_rows
 from eneuro.agent.donkeycar_executor import DonkeyCarSteeringExecutor
 from eneuro.agent.evaluation import run_evaluation
 from eneuro.agent.timed_search import run_timed_search
@@ -213,6 +213,51 @@ def test_car_multitarget_holdout_and_scaling(tmp_path):
     stats = executor.target_normalization()
     assert np.isclose(stats["speed"]["mean"], np.mean([i for i in range(27) if not 17 <= i <= 19]))
     assert stats["throttle"]["scale"] == 1.0
+
+
+def test_car_augmentation_flips_and_shifts_the_raw_steering_label(tmp_path, monkeypatch):
+    from eneuro.agent import car_executor
+
+    class AugmentationDraws:
+        def __init__(self):
+            self.gains = iter((0.04, 1.0))
+
+        def random(self):
+            return 0.0
+
+        def uniform(self, lower, upper):
+            result = next(self.gains)
+            assert lower <= result <= upper
+            return result
+
+    path = tmp_path / "center.jpg"
+    path.touch()
+    original = np.broadcast_to(np.linspace(0, 1, 16, dtype=np.float32), (3, 8, 16)).copy()
+    monkeypatch.setattr(car_executor, "preprocess_camera_image", lambda *args: original.copy())
+    targets = np.array([[1.0, 0.5, 0.0, -0.6]], dtype=np.float32)
+    dataset = SteeringDataset([{"image_path": path, "steering": 0.30}], [0], targets=targets, steering_scale=0.2)
+    dataset.rng = AugmentationDraws()
+    image, target = dataset[0]
+    # Raw steering changes from +0.30 to -0.30 + 2 * 0.04; normalization mean is 0.10.
+    assert target.data[0] == pytest.approx((-0.22 - 0.1) / 0.2)
+    np.testing.assert_array_equal(target.data[1:], targets[0, 1:])
+    assert targets[0, 0] == 1.0
+    assert image.data[0, 4, 2] > original[0, 4, 2]
+    assert image.data[0, 4, 8] > original[0, 4, ::-1][8]
+
+
+def test_car_weighted_steering_mse_uses_raw_units_across_batches():
+    from eneuro.base import Config, Tensor
+    from eneuro.data import DataLoader
+
+    loader = DataLoader([(np.zeros(1), np.array([angle, 0.0])) for angle in (1.0, 2.0)])
+    normalization = {"steering": {"scale": 0.2}, "throttle": {"scale": 1.0}}
+    _, _, per_target, weighted = CarBehavioralCloningExecutor._evaluate(
+        lambda x: Tensor(np.zeros((len(x), 2))), loader, None, "cpu", Config,
+        normalization=normalization, steering_weights=np.array([1.0, 3.0]),
+    )
+    assert per_target["steering"]["rmse"] ** 2 == pytest.approx(0.10)
+    assert weighted == pytest.approx(0.13)
 
 
 def test_donkeycar_holdout_orders_ids_and_preserves_steering(tmp_path):

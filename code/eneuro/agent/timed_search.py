@@ -258,7 +258,7 @@ def _run_timed_search(executor, space, *, budget_s, trials, seed, output, protoc
     print(f"[搜索结束] {stop_reason} | {attempts} 次试验 | 用时 {search_elapsed:.1f}s", flush=True)
 
     if search.best_config is not None and not interrupted and stop_reason != "trial_failed":
-        print(f"[外层测试] 最佳配置 {search.best_config} | 用训练+验证数据重训，单独计时", flush=True)
+        print(f"[外层测试] 按最佳配置 {search.best_config} 重训，单独计时", flush=True)
         refit_start = time.perf_counter()
         profile_start = profile.offset_ns if profile is not None else None
         refit_epochs_completed = 0

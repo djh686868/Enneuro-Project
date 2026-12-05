@@ -211,12 +211,35 @@ python demos/automl_car_agent.py --data-dir $car --device cpu --strategy local `
   --output artifacts/car_cpu_local
 ```
 
-CUDA 入口用 ResNet18 同时预测四项驾驶标签，以标准化验证 MSE 选参。
+ResNet18 入口默认从三路图像学习转向、油门、刹车和速度，用中心摄像头的验证转向 MSE 选参。外层测试也用中心图像，并报告各目标的误差和始终预测零转向的 MSE。用 `--selection normalized-mse` 可以复跑以三路图像和四项标准化验证 MSE 选参的旧协议。
+
+`--augment` 在搜索和重训时随机水平翻转、平移和调整亮度。翻转反转原始转向角，平移按位移方向修正转向角，调整后再应用训练集的标准化。验证和测试图像沿用常规预处理。`--turn-weight 3 --turn-threshold 0.10` 对绝对转向值至少为 0.10 的中心样本赋予 3 倍权重。`--refit-validate-every 5` 每 5 轮比较内层验证分数并保存最佳检查点，最终用保存的权重评估外层留出集。此模式重训期间保留内层验证集。省略此选项时使用完整开发集重训并保存最后一轮。
 
 ```powershell
-python -u demos/automl_car_cuda.py --data-dir $car --strategy evolutionary `
-  --trials 12 --budget-minutes 120 --epochs 1 --refit-epochs 1 `
-  --output artifacts/car_cuda_evolutionary
+$car = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+$run = Join-Path ([IO.Path]::GetTempPath()) "enneuro-car-$([guid]::NewGuid())"
+$env:CUPY_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) 'enneuro-cupy-cache'
+$env:CUDA_VISIBLE_DEVICES = '-1'
+python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --device cpu `
+  --trials 1 --epochs 1 --refit-epochs 2 --refit-validate-every 1 --max-samples 36 --batch-sizes 4 `
+  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --augment --turn-weight 3 --budget-minutes 3 `
+  --log-file (Join-Path $run 'training.log') --output (Join-Path $run 'results')
+Get-Content (Join-Path $run 'training.log') -Tail 10
+```
+
+正式训练用 `--device cuda`，去掉 `--max-samples`，并使用新输出目录。如果当前 PowerShell 会话隐藏了 GPU，先执行 `Remove-Item Env:CUDA_VISIBLE_DEVICES`。训练日志包含数据划分、选参指标、逐批进度、训练损失和测试分数。
+
+Ubuntu 定时任务每 30 分钟调用 `demos/launch_car_automl_when_idle.py` 检查 GPU-0 和 GPU-2，执行时间为每小时第 00 和 30 分钟。发现可用卡后等 2 秒，对同一张卡复核一次。两次读数均需满足显存已用量最多 1,024 MiB、空余至少 8,192 MiB、利用率不高于 5%。`--check-only` 执行本轮检查并显示读数。成功完成一次训练后，同一任务输出目录会跳过后续训练。当前部署的 cron 日志位于 `artifacts/automl_car_scheduled/watcher.log`，单次训练日志与模型分别位于 `run-*/training.log` 和 `run-*/results/`。
+
+宿主机上的任务使用 CUDA 13.0 的 `CUDA_PATH` 和 `LD_LIBRARY_PATH`，从 `crontab -l` 可查看实际路径和参数。当前使用 Matérn-5/2 贝叶斯搜索和中位数剪枝，搜索预算 480 分钟，每组 8 轮，最多 24 组。学习率在 `3e-5` 到 `2e-3` 间按对数采样，批大小为 16 或 32，优化器为 Adam、MomentumSGD 或 SGD。重训运行 100 轮，每 5 轮验证并保留分数最好的检查点。
+
+把 `best_checkpoint.bin` 和 `best_checkpoint.config.json` 放到 Windows 的同一目录。配置记录模型类型、输出顺序、输入尺寸和反标准化统计量。下面的命令从仓库根目录在 RTX 4060 上推理一帧，填写复制后的模型路径和实际的中心摄像头 JPEG 路径。
+
+```powershell
+$checkpoint = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\artifacts\car_demo\best_checkpoint.bin'
+$image = Get-ChildItem 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\IMG' -Filter 'center*.jpg' |
+    Select-Object -First 1 -ExpandProperty FullName
+python -X utf8 demos/drive_car_simulator.py $checkpoint --device cuda --check-image $image
 ```
 
 ## 历史 DonkeyCar 转向数据
@@ -224,7 +247,7 @@ python -u demos/automl_car_cuda.py --data-dir $car --strategy evolutionary `
 将历史数据的 JPEG 放在同一个目录中，文件名用 `数字ID_转向角.jpg`，例如 `42_-0.15.jpg`。至少需要三个不同的有效 ID。训练、验证和测试按 ID 顺序划分，相同 ID 的图像进入同一分区。启动脚本训练单输出 ResNet18，并用验证转向 MSE 选参。
 
 ```powershell
-$donkey = '../../tests/test_donkey/data'
+$donkey = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data'
 python demos/prepare_automl_data.py donkeycar --data-dir $donkey
 python -u demos/automl_donkeycar_cuda.py --data-dir $donkey --strategy local `
   --trials 8 --budget-minutes 120 --epochs 1 --refit-epochs 1 `

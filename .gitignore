@@ -33,3 +33,7 @@ saved_models/
 /data/driving_log.csv
 
 code/metrics/
+
+data/
+tmp/
+*.zip
