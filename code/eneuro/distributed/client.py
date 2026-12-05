@@ -2,6 +2,8 @@
 
 import json
 import socket
+
+from .._nvtx import nvtx_annotate, nvtx_range
 from .protocol import send_message, recv_message
 
 
@@ -21,6 +23,7 @@ class PSClient:
     def __exit__(self, *_):
         self.close()
 
+    @nvtx_annotate("distributed/ps_request")
     def request(self, message, arrays=None):
         try:
             if self.connection is None:
@@ -28,8 +31,10 @@ class PSClient:
                 self.connection.settimeout(self.timeout)
             if message.get('type') == 'RESULT':
                 message = dict(message, optimizer_payload=True)
-            sent = send_message(self.connection, message, arrays)
-            reply, values, received = recv_message(self.connection)
+            with nvtx_range("distributed/ps_send"):
+                sent = send_message(self.connection, message, arrays)
+            with nvtx_range("distributed/ps_wait_reply"):
+                reply, values, received = recv_message(self.connection)
         except (OSError, ValueError, ConnectionError):
             self.close()
             raise

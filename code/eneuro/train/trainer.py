@@ -8,9 +8,9 @@ from ..base import Tensor
 from ..base import as_Tensor
 from ..base.functions import get_array_module
 from ..base import Config
+from .._nvtx import nvtx_annotate, nvtx_enabled, nvtx_range
 from ..profiling import ProfileSession, current_profile
 
-from contextlib import nullcontext
 import sys
 import time
 
@@ -66,11 +66,12 @@ def _profiled_batches(data_loader, profile, name, every):
     index = 0
     while True:
         try:
-            if index % every == 0:
+            if every and index % every == 0:
                 with profile.span(name):
                     batch = next(iterator)
             else:
-                batch = next(iterator)
+                with nvtx_range(name):
+                    batch = next(iterator)
         except StopIteration:
             return
         yield index, batch
@@ -119,19 +120,21 @@ class Trainer:
         target = yb if _is_multilabel(prediction, yb) else target_class
         return target_class, target, self.loss_fn(prediction, target)
 
+    @nvtx_annotate("train/compute_batch_gradients")
     def compute_batch_gradients(self, xb, yb, device='cpu'):
         """计算单批梯度；不更新参数，供单进程基线和 PS Worker 共用。"""
         self.model.cleargrads()
         xb, yb, prediction, _, _, loss = self._forward_loss(xb, yb, device)
         loss.backward()
         gradients = {}
-        for name, param in self.model.named_parameters():
-            if param.requires_grad and param.grad is not None:
-                data = param.grad.data
-                gradients[name] = cp.asnumpy(data) if has_cupy and isinstance(data, cp.ndarray) else np.array(data, copy=True)
-        value = loss.data
-        if has_cupy and isinstance(value, cp.ndarray):
-            value = cp.asnumpy(value)
+        with nvtx_range("train/export_gradients"):
+            for name, param in self.model.named_parameters():
+                if param.requires_grad and param.grad is not None:
+                    data = param.grad.data
+                    gradients[name] = cp.asnumpy(data) if has_cupy and isinstance(data, cp.ndarray) else np.array(data, copy=True)
+            value = loss.data
+            if has_cupy and isinstance(value, cp.ndarray):
+                value = cp.asnumpy(value)
         return float(np.asarray(value)), len(xb), gradients
 
     def init_early_stop(self, patience=5, mode='loss', min_delta=0.0, restore_best_weights=True):
@@ -239,7 +242,7 @@ class Trainer:
                 start_epoch, checkpoint_path, serializer)
         if profiling is None:
             profile = current_profile()
-            with profile.span("fit") if profile is not None else nullcontext():
+            with profile.span("fit") if profile is not None else nvtx_range("fit"):
                 return self._fit(*args)
         session = ProfileSession(profiling, name="trainer", metadata={
             "model": type(self.model).__name__, "device": device, "epochs": epochs,
@@ -254,7 +257,8 @@ class Trainer:
 
     def _fit(self, train_loader, val_loader, epochs, batch_size, verbose, device,
              start_epoch, checkpoint_path, serializer):
-        self.model = self.model.to(device)
+        with nvtx_range("train/model_to_device"):
+            self.model = self.model.to(device)
         
         if verbose:
             # 从 model 中随机抓取一个参数判断其类型以确认训练设备
@@ -291,7 +295,8 @@ class Trainer:
             
             # 保存checkpoint
             if checkpoint_path and serializer:
-                serializer.save_checkpoint(self.model, self.optimizer, epoch, checkpoint_path)
+                with nvtx_range("checkpoint"):
+                    serializer.save_checkpoint(self.model, self.optimizer, epoch, checkpoint_path)
                 if verbose:
                     print(f"Checkpoint saved to {checkpoint_path}")
             
@@ -324,9 +329,10 @@ class Trainer:
 
     def _one_step(self, data_loader, batch_size=32, training=True, verbose=True, device='cpu'):
         profile = current_profile()
-        if profile is None:
-            return self._run_step(data_loader, batch_size, training, verbose, device)
         phase = "train" if training else "validation"
+        if profile is None:
+            with nvtx_range(phase):
+                return self._run_step(data_loader, batch_size, training, verbose, device)
         profile.mark(f"{phase}_start", epoch=self._epoch + 1, device=device)
         with profile.span(phase):
             result = self._run_step(data_loader, batch_size, training, verbose, device, profile)
@@ -340,24 +346,27 @@ class Trainer:
         last_y_hat_shape, last_yb_ndim = None, None
         
         every = profile.config.batch_every if profile is not None else 0
+        annotate = nvtx_enabled()
         prefix = "" if training else "validation_"
         is_cuda = device in ("cuda", "gpu")
         batches = (_profiled_batches(data_loader, profile, prefix + "data_wait", every)
-                   if every else enumerate(data_loader))
+                   if every or annotate else enumerate(data_loader))
 
         def span(name):
-            return profile.span(prefix + name, cuda=is_cuda)
+            name = prefix + name
+            return profile.span(name, cuda=is_cuda) if sampled else nvtx_range(name)
 
         for batch_idx, (Xb, yb) in batches:
             sampled = every and batch_idx % every == 0
-            forward_args = {"span": span} if sampled else {}
+            forward_args = {"span": span} if sampled or annotate else {}
             if training:
                 Xb, yb, y_hat, y_true_cls, y_target, loss = self._forward_loss(Xb, yb, device, **forward_args)
             else:
                 with Config.using_config('enable_backprop', False), Config.using_config('train', False):
                     Xb, yb, y_hat, y_true_cls, y_target, loss = self._forward_loss(Xb, yb, device, **forward_args)
 
-            batch_acc_info = _batch_accuracy(y_hat, yb, y_true_cls, loss_fn=self.loss_fn)
+            with nvtx_range(prefix + "metrics"):
+                batch_acc_info = _batch_accuracy(y_hat, yb, y_true_cls, loss_fn=self.loss_fn)
             if batch_acc_info[0] is None:
                 y_pred = y_hat.data
                 y_true = y_true_cls.data if hasattr(y_true_cls, "data") else y_true_cls
@@ -367,7 +376,7 @@ class Trainer:
 
             if training:
                 self.model.cleargrads()
-                if sampled:
+                if sampled or annotate:
                     with span("backward"):
                         loss.backward()
                     with span("optimizer"):
@@ -383,36 +392,40 @@ class Trainer:
             y_true_list.append(y_true)
             y_pred_list.append(y_pred)
 
-            loss_sum += loss.data * len(Xb)
-            if not np.isnan(batch_acc):
-                acc_sum += batch_acc * len(Xb)
-            sample_num += len(Xb)
+            with nvtx_range(prefix + "metrics/accumulate"):
+                loss_sum += loss.data * len(Xb)
+                if not np.isnan(batch_acc):
+                    acc_sum += batch_acc * len(Xb)
+                sample_num += len(Xb)
 
             # batch 结束回调（仅训练阶段）
             if training and self._on_batch_end is not None:
-                _batch_loss = float(loss.data) if not np.isnan(float(loss.data)) else None
-                _batch_acc  = float(batch_acc)  if not np.isnan(batch_acc)         else None
-                self._on_batch_end({
-                    "epoch":      self._epoch + 1,
-                    "batch":      batch_idx,
-                    "batch_loss": _batch_loss,
-                    "batch_acc":  _batch_acc,
-                })
+                with nvtx_range("train/batch_callback"):
+                    _batch_loss = float(loss.data) if not np.isnan(float(loss.data)) else None
+                    _batch_acc  = float(batch_acc)  if not np.isnan(batch_acc)         else None
+                    self._on_batch_end({
+                        "epoch":      self._epoch + 1,
+                        "batch":      batch_idx,
+                        "batch_loss": _batch_loss,
+                        "batch_acc":  _batch_acc,
+                    })
 
             # 使用visualizer更新指标
             if self.visualizer is not None:
-                if not np.isnan(batch_acc):
-                    if training:
-                        self.visualizer.update_train(loss.data, batch_acc, batch_size=len(Xb))
-                    else:
-                        self.visualizer.update_val(loss.data, batch_acc, batch_size=len(Xb))
+                with nvtx_range(prefix + "visualizer"):
+                    if not np.isnan(batch_acc):
+                        if training:
+                            self.visualizer.update_train(loss.data, batch_acc, batch_size=len(Xb))
+                        else:
+                            self.visualizer.update_val(loss.data, batch_acc, batch_size=len(Xb))
 
             # self.loss_meter.update(loss.data)
             # self.acc_meter.update(acc_sum / sample_num)
 
             if verbose:
-                display_acc = (acc_sum / sample_num) if sample_num > 0 and not np.isnan(acc_sum) else np.nan
-                progress_bar(batch_idx * batch_size + len(Xb), len(data_loader.dataset), self._epoch, loss.data, display_acc)
+                with nvtx_range(prefix + "progress"):
+                    display_acc = (acc_sum / sample_num) if sample_num > 0 and not np.isnan(acc_sum) else np.nan
+                    progress_bar(batch_idx * batch_size + len(Xb), len(data_loader.dataset), self._epoch, loss.data, display_acc)
 
             last_y_hat_shape, last_yb_ndim = y_hat.shape, yb.ndim
             # 显式释放计算图根节点，防止旧图与新图同时驻留显存导致峰值翻倍
@@ -451,6 +464,7 @@ class Evaluator:
         # self.loss_meter = AverageMeter('Loss')
         # self.acc_meter = AverageMeter('Acc')
 
+    @nvtx_annotate("eval/run")
     def evaluate(self, data_loader, batch_size=32, verbose=True, device='cpu'):
         loss_sum, acc_sum, sample_num = 0., 0, 0
         y_true_list = []
@@ -460,14 +474,18 @@ class Evaluator:
             print(f"======================= Start evaluation =======================")
 
         self.model = self.model.to(device)
-        for batch_idx, (Xb, yb) in enumerate(data_loader):
-            Xb = as_Tensor(Xb)
-            yb = as_Tensor(yb)
-            Xb = Xb.to(device)
-            yb = yb.to(device)
+        batches = (_profiled_batches(data_loader, None, "eval/data_wait", 0)
+                   if nvtx_enabled() else enumerate(data_loader))
+        for batch_idx, (Xb, yb) in batches:
+            with nvtx_range("eval/transfer"):
+                Xb = as_Tensor(Xb)
+                yb = as_Tensor(yb)
+                Xb = Xb.to(device)
+                yb = yb.to(device)
 
             with Config.using_config('train', False):
-                y_hat = self.model(Xb)
+                with nvtx_range("eval/forward"):
+                    y_hat = self.model(Xb)
 
                 if yb.ndim > 1:
                     y_true_cls = yb.argmax(axis=1)
@@ -479,7 +497,8 @@ class Evaluator:
                     y_true_cls = yb
                     y_target = yb
 
-                loss = self.loss_fn(y_hat, y_target)
+                with nvtx_range("eval/loss"):
+                    loss = self.loss_fn(y_hat, y_target)
 
             batch_acc_info = _batch_accuracy(y_hat, yb, y_true_cls, loss_fn=self.loss_fn)
             if batch_acc_info[0] is None:

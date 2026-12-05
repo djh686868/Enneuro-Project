@@ -12,8 +12,8 @@ import threading
 import time
 from uuid import uuid4
 
+from .._nvtx import NVTX, _ACTIVE_NVTX, nvtx_range
 from .collectors import SystemCollector
-from .nsight import NVTX
 from .timing import CudaEventTimer
 
 
@@ -105,6 +105,7 @@ class ProfileSession:
         self._last_published = 0.0
         self._nvtx = NVTX(self.enabled and self.config.nvtx)
         self._nvtx_backend = None
+        self._nvtx_token = None
         self._cuda_drain_lock = threading.Lock()
         self._pending_cuda = deque()
         self._cuda_unavailable = False
@@ -138,9 +139,13 @@ class ProfileSession:
         if self.config.system_metrics:
             self._worker = threading.Thread(target=self._collect, name="EnNeuro-Profiler", daemon=True)
             self._worker.start()
+        if self._nvtx_backend is not None:
+            self._nvtx_token = _ACTIVE_NVTX.set(self._nvtx)
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        if self._nvtx_token is not None:
+            _ACTIVE_NVTX.reset(self._nvtx_token)
         _ACTIVE.reset(self._token)
         if not self.enabled:
             self._status = "completed"
@@ -340,13 +345,14 @@ class ProfileSession:
     def span(self, name, *, cuda=False):
         """Measure wall and current-thread CPU time, optionally current-stream CUDA time."""
         if not self.enabled or self._status != "running":
-            yield
+            with nvtx_range(name):
+                yield
             return
         cuda_start = self._start_cuda() if cuda and self.config.cuda_timing else None
         exhausted = False
         wall, cpu = time.perf_counter_ns(), time.thread_time_ns()
         try:
-            with self._nvtx.range(name):
+            with self._nvtx.range(name) if self._nvtx_backend is not None else nvtx_range(name):
                 yield
         except StopIteration:
             exhausted = True

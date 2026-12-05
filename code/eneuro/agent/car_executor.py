@@ -11,19 +11,28 @@ import csv
 import random
 import time
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import cached_property
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_range
 from ..profiling import current_profile
 from ..profiling.cuda import cuda_device_name
+from ._profiling import profile_span
 from .protocol import TrialResult
 
 DRIVING_TARGETS = ("steering", "throttle", "brake", "speed")
+STEERING_AUGMENTATION = {
+    "probability": 0.65, "horizontal_flip_probability": 0.5,
+    "max_horizontal_shift_fraction": 0.06, "steering_per_width_shift": 2.0,
+    "brightness_gain_range": (0.75, 1.25),
+}
 
 
 # 统一把 CPU 上的 NumPy 数组和 CUDA 上的 CuPy 数组转换成 NumPy，方便
@@ -40,7 +49,8 @@ def _as_numpy(value: Any) -> np.ndarray:
         import cupy as cp  # type: ignore
 
         if isinstance(value, cp.ndarray):
-            return cp.asnumpy(value)
+            with nvtx_range("cuda/copy/D2H"):
+                return cp.asnumpy(value)
     except ImportError:
         pass
     return np.asarray(value)
@@ -76,6 +86,26 @@ def _check_deadline(deadline: float | None) -> None:
         raise _SearchDeadline("试验完成验证前已达到搜索时限")
 
 
+def _augment_steering_image(image: np.ndarray, steering: float, rng: np.random.Generator):
+    import cv2
+
+    config = STEERING_AUGMENTATION
+    if rng.random() >= config["probability"]:
+        return image, steering
+    if rng.random() < config["horizontal_flip_probability"]:
+        image = image[:, :, ::-1]
+        steering = -steering
+    fraction = config["max_horizontal_shift_fraction"]
+    shift = rng.uniform(-fraction, fraction)
+    _, height, width = image.shape
+    matrix = np.array([[1, 0, shift * width], [0, 1, 0]], dtype=np.float32)
+    # 图中道路右移时，车辆需要增加向右的转向指令。
+    image = cv2.warpAffine(image.transpose(1, 2, 0), matrix, (width, height), borderMode=cv2.BORDER_REPLICATE)
+    steering = float(np.clip(steering + shift * config["steering_per_width_shift"], -1.0, 1.0))
+    gain = rng.uniform(*config["brightness_gain_range"])
+    return np.ascontiguousarray(np.clip(image * gain, 0.0, 1.0).transpose(2, 0, 1)), steering
+
+
 class SteeringDataset:
     """按需从磁盘读取图像的车辆转向数据集。
 
@@ -86,11 +116,14 @@ class SteeringDataset:
 
     def __init__(self, rows: Sequence[dict[str, Any]],
                  indices: Sequence[int], image_size: tuple[int, int] = (64, 32), *,
-                 targets: np.ndarray | None = None):
+                 targets: np.ndarray | None = None, augmentation_seed: int | None = None,
+                 steering_scale: float = 1.0):
         self.rows = rows
         self.indices = list(indices)
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.targets = targets
+        self.rng = np.random.default_rng(augmentation_seed) if augmentation_seed is not None else None
+        self.steering_scale = steering_scale
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -108,9 +141,14 @@ class SteeringDataset:
             raise ValueError(f"OpenCV 无法解码图像：{path}") from exc
         target = (self.targets[source] if self.targets is not None
                   else np.asarray([row["steering"]], dtype=np.float32))
+        if self.rng is not None:
+            image, steering = _augment_steering_image(image, row["steering"], self.rng)
+            target = target.copy()
+            target[0] += (steering - row["steering"]) / self.steering_scale
         return Tensor(image), Tensor(target)
 
 
+@nvtx_annotate("automl/read_vehicle_manifest")
 def read_steering_rows(data_dir: str | Path, *, camera: str | Sequence[str] = "center",
                        max_samples: int | None = None, camera_correction: float = 0.2,
                        include_telemetry: bool = False) -> list[dict[str, Any]]:
@@ -225,8 +263,8 @@ class CarBehavioralCloningExecutor:
 
     AutoML 搜索器只需要调用 `execute(config)`。执行器内部负责固定随机
     种子、读取 CSV、建立时间顺序划分、训练模型并返回验证 MSE。
-    配置选定后，evaluate_final 用训练与验证数据重训，再评分外层留出集。
-    重训可以指定独立的轮数，未指定时沿用候选配置的训练轮数。
+    配置选定后，evaluate_final 重训模型，再评分外层留出集。重训可以使用
+    完整开发集，或保留内层验证集挑选检查点。重训轮数可单独指定。
     """
 
     def __init__(self, data_dir: str | Path, *, epochs: int = 1, refit_epochs: int | None = None,
@@ -234,11 +272,22 @@ class CarBehavioralCloningExecutor:
                  device_id: int = 0,
                  image_size: tuple[int, int] = (64, 32), max_samples: int | None = None,
                  cameras: Sequence[str] = ("center",), camera_correction: float = 0.2,
-                 train_ratio: float = 0.8, val_ratio: float = 0.1, model: str = "tiny"):
+                 train_ratio: float = 0.8, val_ratio: float = 0.1, model: str = "tiny",
+                 on_batch: Callable[[dict[str, Any]], None] | None = None,
+                 select_center_steering: bool = False, augment: bool = False,
+                 turn_weight: float = 1.0, turn_threshold: float = 0.1, refit_validate_every: int = 0):
         if train_ratio <= 0 or val_ratio <= 0 or train_ratio + val_ratio >= 1:
             raise ValueError("train_ratio and val_ratio must leave a test split")
         if model not in {"tiny", "resnet18"}:
             raise ValueError("model must be tiny or resnet18")
+        if select_center_steering and (model != "resnet18" or "center" not in cameras):
+            raise ValueError("center steering selection requires resnet18 and the center camera")
+        if not isfinite(turn_weight) or turn_weight < 1 or not 0 < turn_threshold <= 1:
+            raise ValueError("turn_weight must be finite and >= 1; turn_threshold must be in (0, 1]")
+        if turn_weight != 1 and not select_center_steering:
+            raise ValueError("turn weighting requires center steering selection")
+        if refit_validate_every < 0:
+            raise ValueError("refit_validate_every must be nonnegative")
         self.model = model
         self.target_names = DRIVING_TARGETS if model == "resnet18" else ("steering",)
         self.data_dir = Path(data_dir).resolve()
@@ -256,6 +305,18 @@ class CarBehavioralCloningExecutor:
         self.camera_correction = float(camera_correction)
         self.train_ratio = float(train_ratio)
         self.val_ratio = float(val_ratio)
+        self.on_batch = on_batch
+        self.select_center_steering = select_center_steering
+        self.augment = augment
+        self.turn_weight = turn_weight
+        self.turn_threshold = turn_threshold
+        self.refit_validate_every = refit_validate_every
+
+    @property
+    def selection_metric(self) -> str:
+        if not self.select_center_steering:
+            return "mse"
+        return "steering_weighted_mse" if self.turn_weight > 1 else "steering_mse"
 
     @cached_property
     def device_name(self) -> str:
@@ -321,6 +382,8 @@ class CarBehavioralCloningExecutor:
             groups = sorted({rows[i]["group"] for i in indices})
             info = {"images": len(indices), "driving_rows": len(groups),
                     "first_csv_row_index": groups[0], "last_csv_row_index": groups[-1]}
+            if self.select_center_steering and name != "train":
+                info["evaluated_images"] = sum(rows[i]["camera"] == "center" for i in indices)
             if self.model == "resnet18":
                 ranges = [[groups[0], groups[0]]]
                 for group in groups[1:]:
@@ -350,9 +413,24 @@ class CarBehavioralCloningExecutor:
     def target_normalization(self) -> dict | None:
         return self._normalized_targets[1]
 
+    def verification_protocol(self) -> dict[str, Any]:
+        """报告执行器实际使用的划分、回归口径与训练设置。"""
+        return {
+            "data": str(self.data_dir), "splits": self.split_metadata(),
+            "model": "ResNet18Regressor" if self.model == "resnet18" else "TinySteeringRegressor",
+            "device": self.device if self.device == "cpu" else self.device_name,
+            "device_id": self.device_id, "backend": self.backend, "image_size": list(self.image_size),
+            "epochs": self.epochs, "refit_epochs": self.refit_epochs, "training_seed": self.seed,
+            "max_samples": self.max_samples, "cameras": list(self.cameras),
+            "camera_correction": self.camera_correction,
+            "objective": "val_mse", "test_metric": "test_mse",
+            "target_names": list(self.target_names), "target_normalization": self.target_normalization(),
+        }
+
     def execute(self, config: Mapping[str, Any], *, deadline: float | None = None,
                 on_epoch: Callable[[int, float, float | None], None] | None = None,
-                report_progress: Callable[[int, float], bool] | None = None) -> TrialResult:
+                report_progress: Callable[[int, float], bool] | None = None,
+                checkpoint: str | Path | None = None) -> TrialResult:
         """执行车辆回归试验，超时或发散的结果不参与排名。"""
         try:
             _check_deadline(deadline)
@@ -360,11 +438,11 @@ class CarBehavioralCloningExecutor:
             with self._device_scope():
                 metrics = self._fit_and_score(
                     config, train, val, "val", epochs=self.epochs, deadline=deadline, on_epoch=on_epoch,
-                    report_progress=report_progress,
+                    report_progress=report_progress, checkpoint=checkpoint,
                 )
             if metrics["epochs_completed"] < self.epochs:
                 return TrialResult(float("inf"), metrics, status="pruned")
-            return TrialResult(metrics["val_mse"], metrics)
+            return TrialResult(metrics[f"val_{self.selection_metric}"], metrics)
         except _SearchDeadline as exc:
             return TrialResult(float("inf"), {"epochs_completed": exc.epochs_completed},
                                status="timed_out", error=str(exc))
@@ -380,29 +458,42 @@ class CarBehavioralCloningExecutor:
 
     def execute_with_progress(self, config: Mapping[str, Any], report_progress: Callable[[int, float], bool], *,
                               deadline: float | None = None,
-                              on_epoch: Callable[[int, float, float | None], None] | None = None) -> TrialResult:
+                              on_epoch: Callable[[int, float, float | None], None] | None = None,
+                              checkpoint: str | Path | None = None) -> TrialResult:
         """在每轮结束时上报完整验证集的 MSE，并在下一轮开始前处理剪枝。"""
-        return self.execute(config, deadline=deadline, on_epoch=on_epoch, report_progress=report_progress)
+        return self.execute(config, deadline=deadline, on_epoch=on_epoch,
+                            report_progress=report_progress, checkpoint=checkpoint)
 
     def evaluate_final(self, config: Mapping[str, Any], *,
                        on_epoch: Callable[[int, float, float | None], None] | None = None,
                        checkpoint: str | Path | None = None) -> dict[str, Any]:
-        """用完整开发集重训，并对选定配置评分一次。"""
+        """重训后在外层测试集评分。启用轮次选择时，保留内层验证集选权重。"""
         _, train, val, test = self._splits
-        with self._device_scope():
-            return self._fit_and_score(
-                config, train + val, test, "test", epochs=self.refit_epochs, on_epoch=on_epoch, checkpoint=checkpoint,
+        select_epoch = self.refit_validate_every > 0
+        with self._device_scope(), ExitStack() as stack:
+            selected_path = checkpoint
+            if select_epoch and checkpoint is None:
+                selected_path = Path(stack.enter_context(TemporaryDirectory())) / "best.bin"
+            metrics = self._fit_and_score(
+                config, train if select_epoch else train + val, test, "test", epochs=self.refit_epochs,
+                on_epoch=on_epoch, checkpoint=selected_path, refit_validation=val if select_epoch else None,
             )
+            if checkpoint is None:
+                metrics.pop("checkpoint", None)
+            return metrics
 
+    @nvtx_annotate("automl/vehicle_fit_and_score")
     def _fit_and_score(self, config: Mapping[str, Any], train_indices: list[int],
                        score_indices: list[int], split: str, *, epochs: int, deadline: float | None = None,
                        on_epoch=None, checkpoint: str | Path | None = None,
-                       report_progress: Callable[[int, float], bool] | None = None) -> dict[str, Any]:
+                       report_progress: Callable[[int, float], bool] | None = None,
+                       refit_validation: list[int] | None = None) -> dict[str, Any]:
         from eneuro.base import Config, as_Tensor
         from eneuro.data import DataLoader
         from eneuro.nn.loss import meanSquaredError
         from eneuro.nn.optim import Adam, MomentumSGD, SGD
         from eneuro.train.trainer import Trainer
+        from eneuro.utils.serializer import Serializer
 
         # 同一评估对的所有配置共享训练种子，控制初始化和样本顺序。
         np.random.seed(self.seed)
@@ -411,11 +502,27 @@ class CarBehavioralCloningExecutor:
         rows = self._splits[0]
         start = time.perf_counter()
         targets, normalization = self._normalized_targets
-        train_ds = SteeringDataset(rows, train_indices, self.image_size, targets=targets)
-        score_ds = SteeringDataset(rows, score_indices, self.image_size, targets=targets)
+        train_ds = SteeringDataset(rows, train_indices, self.image_size, targets=targets,
+                                   augmentation_seed=self.seed if self.augment else None,
+                                   steering_scale=normalization["steering"]["scale"] if normalization else 1.0)
+
+        def evaluation_loader(indices, name):
+            if self.select_center_steering:
+                indices = [i for i in indices if rows[i]["camera"] == "center"]
+                if not indices:
+                    raise ValueError(f"{name} split has no center images")
+            dataset = SteeringDataset(rows, indices, self.image_size, targets=targets)
+            weights = None
+            if self.turn_weight > 1:
+                weights = np.array([self.turn_weight if abs(rows[i]["steering"]) >= self.turn_threshold else 1.0
+                                    for i in indices], dtype=np.float64)
+            return DataLoader(dataset, batch_size=32 if self.model == "resnet18" else 64), indices, weights
+
+        score_loader, score_indices, score_weights = evaluation_loader(score_indices, split)
+        if refit_validation is not None:
+            refit_loader, _, refit_weights = evaluation_loader(refit_validation, "val")
         batch_size = int(config["batch_size"])
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-        score_loader = DataLoader(score_ds, batch_size=32 if self.model == "resnet18" else 64, shuffle=False)
 
         if self.model == "resnet18":
             from eneuro.nn.resnet18_regression import ResNet18Regressor
@@ -423,12 +530,14 @@ class CarBehavioralCloningExecutor:
             model = ResNet18Regressor(out_features=len(self.target_names))
         else:
             model = TinySteeringRegressor()
-        sample_x, _ = train_ds[0]
         # 先用 NumPy 的固定种子初始化延迟层，训练开始前再移动参数到 CUDA。
         # 初始化阶段禁用 BatchNorm 统计量更新。
-        with Config.no_grad(), Config.test_mode():
-            model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
-        model.to(self.device)
+        with nvtx_range("automl/initialize_model"):
+            sample_x, _ = train_ds[0]
+            with Config.no_grad(), Config.test_mode():
+                model(as_Tensor(np.expand_dims(sample_x.data, axis=0)))
+        with nvtx_range("automl/model_to_device"):
+            model.to(self.device)
         params = {}
         model._flatten_params(params)
         if self.device in {"cuda", "gpu"}:
@@ -448,29 +557,55 @@ class CarBehavioralCloningExecutor:
             loss = metrics["batch_loss"]
             if loss is None or not isfinite(loss):
                 raise _NonFiniteTrial("车辆训练损失出现非有限值")
+            if self.on_batch is not None:
+                batch = metrics["batch"] + 1
+                self.on_batch({
+                    "phase": "search" if split == "val" else "refit",
+                    "epoch": metrics["epoch"], "epochs": epochs,
+                    "batch": batch, "batches": len(train_loader),
+                    "samples": min(batch * batch_size, len(train_ds)), "total_samples": len(train_ds),
+                    "loss": loss / len(self.target_names), "elapsed_s": time.perf_counter() - start,
+                })
 
         trainer = Trainer(model, meanSquaredError, optimizer,
-                          on_batch_end=check_training_batch if deadline is not None else None)
+                          on_batch_end=check_training_batch if deadline is not None or self.on_batch else None)
         profile = current_profile()
-        scoring_phase = "validation" if split == "val" else "automl.test"
         cuda = self.device in {"cuda", "gpu"}
 
-        def score():
-            with profile.span(scoring_phase, cuda=cuda) if profile is not None else nullcontext():
-                mse, mae, per_target = self._evaluate(
-                    model, score_loader, meanSquaredError, self.device, Config,
-                    deadline=deadline, normalization=normalization,
+        def score(loader, weights, score_split):
+            scoring_phase = "validation" if score_split == "val" else "automl.test"
+            with profile_span(profile, scoring_phase, cuda=cuda):
+                mse, mae, per_target, weighted_mse = self._evaluate(
+                    model, loader, meanSquaredError, self.device, Config,
+                    deadline=deadline, normalization=normalization, steering_weights=weights,
                 )
-            if profile is not None and split == "val":
-                profile.count("validation_samples", len(score_ds))
-            if not isfinite(mse) or not isfinite(mae):
+            if profile is not None and score_split == "val":
+                profile.count("validation_samples", len(loader.dataset))
+            objective = per_target["steering"]["rmse"] ** 2 if self.select_center_steering else mse
+            if weighted_mse is not None:
+                objective = weighted_mse
+            if not all(map(isfinite, (mse, mae, objective))):
                 raise _NonFiniteTrial("车辆评估指标出现非有限值")
-            return mse, mae, per_target
+            return mse, mae, per_target, objective
+
+        def save_checkpoint(epoch):
+            model_config = {"type": "TinySteeringRegressor" if self.model == "tiny" else type(model).__name__,
+                            "image_size": list(self.image_size)}
+            if self.model == "resnet18":
+                model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
+            if normalization:
+                model_config["target_normalization"] = normalization
+            with profile_span(profile, "automl.checkpoint"):
+                Serializer.save_checkpoint_binary(model, optimizer, epoch, checkpoint, model_config=model_config)
 
         epochs = max(1, epochs)
         epochs_completed = 0
         train_mse_by_epoch = []
+        refit_scores = []
+        selected_epoch = None
+        best_refit_objective = float("inf")
         scores = None
+        validate_each_epoch = report_progress is not None or (split == "val" and checkpoint is not None)
         try:
             for epoch in range(1, epochs + 1):
                 _check_deadline(deadline)
@@ -483,24 +618,35 @@ class CarBehavioralCloningExecutor:
                 if not isfinite(train_mse):
                     raise _NonFiniteTrial("车辆训练损失出现非有限值")
                 train_mse_by_epoch.append(train_mse)
-                if report_progress is not None:
-                    scores = score()
+                if validate_each_epoch:
+                    scores = score(score_loader, score_weights, split)
                     if on_epoch is not None:
-                        on_epoch(epoch, train_mse, scores[0])
+                        on_epoch(epoch, train_mse, scores[3])
                     _check_deadline(deadline)
-                    if report_progress(epoch, scores[0]) and epoch < epochs:
+                    if report_progress is not None and report_progress(epoch, scores[3]) and epoch < epochs:
                         break
+                elif refit_validation is not None and (epoch % self.refit_validate_every == 0 or epoch == epochs):
+                    validation = score(refit_loader, refit_weights, "val")[3]
+                    refit_scores.append({"epoch": epoch, "objective": validation})
+                    if validation < best_refit_objective:
+                        best_refit_objective = validation
+                        selected_epoch = epoch
+                        save_checkpoint(epoch)
+                    if on_epoch is not None:
+                        on_epoch(epoch, train_mse, validation)
                 elif on_epoch is not None and (split == "test" or epoch < epochs):
                     on_epoch(epoch, train_mse, None)
+            if selected_epoch is not None:
+                Serializer.load_checkpoint_binary(checkpoint, model, SimpleNamespace())
             if scores is None:
-                scores = score()
+                scores = score(score_loader, score_weights, split)
                 if on_epoch is not None and split == "val":
-                    on_epoch(epochs, train_mse, scores[0])
+                    on_epoch(epochs, train_mse, scores[3])
             _check_deadline(deadline)
         except (_SearchDeadline, _NonFiniteTrial) as exc:
             exc.epochs_completed = epochs_completed
             raise
-        mse, mae, per_target = scores
+        mse, mae, per_target, objective = scores
 
         metrics = {
             "train_mse": train_mse,
@@ -511,58 +657,71 @@ class CarBehavioralCloningExecutor:
             f"{split}_mae": mae,
             "samples": len(rows),
             "train_samples": len(train_ds),
-            f"{split}_samples": len(score_ds),
+            f"{split}_samples": len(score_indices),
             "elapsed_s": time.perf_counter() - start,
             "device": self.device,
             "image_size": list(self.image_size),
         }
         if per_target is not None:
             metrics[f"{split}_per_target"] = per_target
+        if self.select_center_steering:
+            metrics[f"{split}_steering_mse"] = per_target["steering"]["rmse"] ** 2
+            baseline = np.array([rows[i]["steering"] ** 2 for i in score_indices], dtype=np.float64)
+            metrics[f"{split}_straight_baseline_mse"] = float(baseline.mean())
+            if score_weights is not None:
+                metrics[f"{split}_steering_weighted_mse"] = objective
+                metrics[f"{split}_straight_baseline_weighted_mse"] = float(np.average(baseline, weights=score_weights))
+                metrics[f"{split}_turn_samples"] = int((score_weights > 1).sum())
+        if selected_epoch is not None:
+            metrics.update(selected_epoch=selected_epoch, refit_validation_curve=refit_scores,
+                           refit_validation_metric=f"val_{self.selection_metric}")
         if checkpoint is not None:
-            from eneuro.utils.serializer import Serializer
-
-            model_config = {"type": "TinySteeringRegressor" if self.model == "tiny" else type(model).__name__,
-                            "image_size": list(self.image_size)}
-            if self.model == "resnet18":
-                model_config.update(out_features=len(self.target_names), target_names=list(self.target_names))
-            if normalization:
-                model_config["target_normalization"] = normalization
-            with profile.span("automl.checkpoint") if profile is not None else nullcontext():
-                Serializer.save_checkpoint_binary(model, optimizer, epochs, checkpoint, model_config=model_config)
+            if selected_epoch is None:
+                save_checkpoint(epochs_completed)
             metrics["checkpoint"] = str(checkpoint)
         return metrics
 
     @staticmethod
     def _evaluate(model, loader, loss_fn, device: str, Config, *, deadline: float | None = None,
-                  normalization: dict | None = None):
+                  normalization: dict | None = None, steering_weights: np.ndarray | None = None):
         """报告归一化空间的平均误差，并按原始单位拆分四个目标。"""
         names = tuple(normalization) if normalization else ("steering",)
         squared = np.zeros(len(names), dtype=np.float64)
         absolute = np.zeros(len(names), dtype=np.float64)
         loss_sum = 0.0
+        weighted_sum = 0.0
         count = 0
         with Config.using_config("enable_backprop", False), Config.using_config("train", False):
             for xb, yb in loader:
                 _check_deadline(deadline)
-                xb = xb.to(device)
-                yb = yb.to(device)
-                pred = model(xb)
-                diff = _as_numpy(pred.data - yb.data)
-                if normalization:
-                    squared += np.square(diff, dtype=np.float64).sum(axis=0)
-                else:
-                    loss_sum += float(_as_numpy(loss_fn(pred, yb).data)) * len(diff)
-                absolute += np.abs(diff).sum(axis=0, dtype=np.float64)
-                count += len(diff)
+                with nvtx_range("automl/score_to_device"):
+                    xb = xb.to(device)
+                    yb = yb.to(device)
+                with nvtx_range("automl/score_forward"):
+                    pred = model(xb)
+                with nvtx_range("automl/score_metrics"):
+                    diff = _as_numpy(pred.data - yb.data)
+                    if normalization:
+                        batch_squared = np.square(diff, dtype=np.float64)
+                        squared += batch_squared.sum(axis=0)
+                        if steering_weights is not None:
+                            weighted_sum += float(steering_weights[count:count + len(diff)] @ batch_squared[:, 0])
+                    else:
+                        loss_sum += float(_as_numpy(loss_fn(pred, yb).data)) * len(diff)
+                    absolute += np.abs(diff).sum(axis=0, dtype=np.float64)
+                    count += len(diff)
         _check_deadline(deadline)
         mae = absolute / count
         if normalization is None:
-            return loss_sum / count, float(mae[0]), None
+            return loss_sum / count, float(mae[0]), None, None
         mse = squared / count
         per_target = {
             name: {"mae": float(mae[i] * normalization[name]["scale"]),
                    "rmse": float(np.sqrt(mse[i]) * normalization[name]["scale"])}
             for i, name in enumerate(names)
         }
-        return float(mse.mean()), float(mae.mean()), per_target
+        weighted_mse = None
+        if steering_weights is not None:
+            weighted_mse = weighted_sum / float(steering_weights.sum()) * normalization["steering"]["scale"] ** 2
+        return float(mse.mean()), float(mae.mean()), per_target, weighted_mse
 

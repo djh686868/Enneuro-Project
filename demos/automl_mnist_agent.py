@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "code"))
 
 from eneuro.agent import MNISTExecutor, SearchSpace, make_tiny_mnist
 from eneuro.agent._profiling import Profiling, add_profiling_arguments, profiling_from_args
+from eneuro.agent._cli import add_expert_arguments, expert_reports_from_args
 from eneuro.agent.evaluation import run_evaluation
 from eneuro.agent.search import DEFAULT_GP_KERNEL, GP_KERNELS, SEARCH_STRATEGIES
 
@@ -58,7 +59,7 @@ def run_mnist_demo(trials: int = 4, seed: int = 7, output: str | Path = "artifac
                    test_samples: int = 256, epochs: int = 1, *, val_samples: int = 64,
                    inner_folds: int = 1, runs: int = 1, split_seed: int = 0,
                    strategy: str = "random", gp_kernel: str = DEFAULT_GP_KERNEL,
-                   profiling: Profiling = None):
+                   profiling: Profiling = None, expert_reports=None):
     """执行 MNIST 调参和外层评估，返回首个种子的搜索结果。
 
     ``train_samples + val_samples`` 决定开发集的样本预算。留出模式下，
@@ -112,6 +113,7 @@ def run_mnist_demo(trials: int = 4, seed: int = 7, output: str | Path = "artifac
         strategy=strategy,
         gp_kernel=gp_kernel,
         profiling=profiling,
+        expert_reports=expert_reports,
         protocol={
             "task": "mnist",
             "data": data_source,
@@ -164,9 +166,11 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--output", default="artifacts/automl_mnist")
     add_profiling_arguments(parser)
+    add_expert_arguments(parser)
     args = parser.parse_args()
     run_mnist_demo(args.trials, args.seed, args.output, args.data,
                    args.train_samples, args.test_samples, args.epochs,
                    val_samples=args.val_samples, inner_folds=args.inner_folds,
                    runs=args.runs, split_seed=args.split_seed, strategy=args.strategy,
-                   gp_kernel=args.gp_kernel, profiling=profiling_from_args(args))
+                   gp_kernel=args.gp_kernel, profiling=profiling_from_args(args),
+                   expert_reports=expert_reports_from_args(args))

@@ -5,6 +5,7 @@ from typing import List, Any
 from .logger import get_logger
 from .config import Config
 from .model import AutoDriveNet
+from eneuro._nvtx import nvtx_annotate, nvtx_range
 from eneuro.utils.serializer import Serializer
 from eneuro.base.core import as_Tensor
 
@@ -17,6 +18,7 @@ class Predictor:
         self.model_version = "1.0.0"
         self.load_model()
     
+    @nvtx_annotate("serving/load_model")
     def load_model(self):
         try:
             json_path = os.path.join(self.model_path, 'model_light.json')
@@ -39,6 +41,7 @@ class Predictor:
             'bias': np.array([0.1, 0.2, 0.3])
         }
     
+    @nvtx_annotate("serving/predict")
     def predict(self, inputs: List[List[float]]) -> List[float]:
         if self.model is None:
             raise RuntimeError("Model not loaded")
@@ -64,19 +67,20 @@ class Predictor:
                 logger.debug(f"Prediction completed, input shape: {input_array.shape}, output length: {len(result)}")
                 return result
             else:
-                input_array = np.array(inputs)
-                if input_array.ndim == 1:
-                    input_array = input_array.reshape(1, -1)
-                
-                batch_size = input_array.shape[0]
-                input_tensor_data = input_array.reshape(batch_size, 3, 120, 160)
-                input_tensor = as_Tensor(input_tensor_data)
-                
-                result = self.model(input_tensor)
-                result_np = result.data if hasattr(result, 'data') else np.array(result)
-                
-                logger.debug(f"Prediction completed, input shape: {input_tensor_data.shape}, output shape: {result_np.shape}")
-                return result_np.flatten().tolist()
+                with nvtx_range("serving/prepare_inputs"):
+                    input_array = np.array(inputs)
+                    if input_array.ndim == 1:
+                        input_array = input_array.reshape(1, -1)
+                    batch_size = input_array.shape[0]
+                    input_tensor_data = input_array.reshape(batch_size, 3, 120, 160)
+                    input_tensor = as_Tensor(input_tensor_data)
+
+                with nvtx_range("serving/forward"):
+                    result = self.model(input_tensor)
+                with nvtx_range("serving/format_outputs"):
+                    result_np = result.data if hasattr(result, 'data') else np.array(result)
+                    logger.debug(f"Prediction completed, input shape: {input_tensor_data.shape}, output shape: {result_np.shape}")
+                    return result_np.flatten().tolist()
         except Exception as e:
             logger.error(f"Prediction failed: {e}")
             raise

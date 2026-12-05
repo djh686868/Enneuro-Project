@@ -7,6 +7,7 @@ try:
 except ImportError:
     has_cupy = False
 from ..base import functions as F
+from .._nvtx import nvtx_range
 from ..base import *
 from ..base.parameter import Parameter
 from ..base.functions import pair, get_array_module
@@ -30,7 +31,8 @@ class Layer:
         super().__setattr__(name, value)
 
     def __call__(self, *inputs):
-        outputs = self.forward(*inputs)
+        with nvtx_range("nn/forward", type(self)):
+            outputs = self.forward(*inputs)
         if not isinstance(outputs, tuple):
             outputs = (outputs,)
         self.inputs = [weakref.ref(x) for x in inputs]
@@ -54,11 +56,13 @@ class Layer:
                     param.device = device
                 elif device in ['cuda', 'gpu']:
                     if has_cupy and isinstance(param.data, np.ndarray):
-                        param._data = cp.asarray(param.data)
+                        with nvtx_range("cuda/copy/H2D"):
+                            param._data = cp.asarray(param.data)
                     param.device = 'cuda'
                 else:  # cpu
                     if has_cupy and isinstance(param.data, cp.ndarray):
-                        param._data = cp.asnumpy(param.data)
+                        with nvtx_range("cuda/copy/D2H"):
+                            param._data = cp.asnumpy(param.data)
                     param.device = 'cpu'
 
         self.device = device

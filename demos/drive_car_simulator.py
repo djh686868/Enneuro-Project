@@ -25,7 +25,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class DriverModel:
-    def __init__(self, checkpoint: Path):
+    def __init__(self, checkpoint: Path, *, device: str = "cpu"):
         sys.path.insert(0, str(ROOT / "code"))
         from eneuro.agent.car_executor import preprocess_camera_image
         from eneuro.base import Config, Tensor
@@ -44,13 +44,16 @@ class DriverModel:
         self.preprocess = preprocess_camera_image
         self.config = Config
         self.tensor = Tensor
+        self.device = device
         self.model = ResNet18Regressor(out_features=config["out_features"])
         self.epoch = Serializer.load_checkpoint_binary(checkpoint, self.model, SimpleNamespace())
+        self.model.to(device)
 
     def predict(self, image: bytes) -> dict[str, float]:
         frame = self.preprocess(image, self.image_size)
         with self.config.no_grad(), self.config.test_mode():
-            output = self.model(self.tensor(frame[None, ...])).data[0]
+            batch = self.tensor(frame[None, ...], device=self.device)
+            output = self.model(batch).to("cpu").data[0]
         values = {
             name: float(value) * scale + mean
             for name, value, scale, mean in zip(
@@ -140,12 +143,13 @@ def main():
                         help="本项目生成的终训权重 .bin，需与同名 .config.json 放在一起")
     parser.add_argument("image_folder", type=Path, nargs="?", help="可选的摄像头图像保存目录")
     parser.add_argument("--check-image", type=Path, help="对一张图片推理并打印四项预测")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="模拟器推理设备")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("websockets.server").setLevel(logging.WARNING)
     try:
         checkpoint = args.model or (REFIT_MODEL if REFIT_VERIFIED.is_file() else DEFAULT_MODEL)
-        model = DriverModel(checkpoint)
+        model = DriverModel(checkpoint, device=args.device)
         LOGGER.info("已加载 %d 轮终训权重 %s", model.epoch, checkpoint)
         if args.check_image:
             print(json.dumps(model.predict(args.check_image.read_bytes()), indent=2))

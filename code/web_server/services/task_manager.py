@@ -13,6 +13,8 @@ import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../"))
 
+from eneuro._nvtx import nvtx_annotate, nvtx_range
+
 
 @dataclass
 class TrainingTask:
@@ -27,6 +29,7 @@ class TrainingTask:
 _tasks: dict[str, TrainingTask] = {}
 
 
+@nvtx_annotate("web/train_task")
 def _training_worker(config: dict, q: queue.Queue, task: TrainingTask):
     """线程入口：实例化模型、加载数据、运行训练。"""
     try:
@@ -39,13 +42,15 @@ def _training_worker(config: dict, q: queue.Queue, task: TrainingTask):
         task.status = "running"
         q.put({"type": "status", "status": "running"})
 
-        _, model = build_model_from_config(config["model_config"])
+        with nvtx_range("web/build_model"):
+            _, model = build_model_from_config(config["model_config"])
 
-        train_loader, val_loader = load_dataset_for_training(
-            dataset_id=config["dataset_id"],
-            batch_size=config["batch_size"],
-            val_split=config["val_split"],
-        )
+        with nvtx_range("web/load_dataset"):
+            train_loader, val_loader = load_dataset_for_training(
+                dataset_id=config["dataset_id"],
+                batch_size=config["batch_size"],
+                val_split=config["val_split"],
+            )
 
         optim_map = {"adam": Adam, "sgd": SGD, "momentum_sgd": MomentumSGD}
         optimizer_cls = optim_map.get(config["optimizer"], Adam)

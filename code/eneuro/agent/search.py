@@ -8,15 +8,20 @@ from copy import copy
 from itertools import count
 import json
 from math import erfc, isfinite, log10, pi, sqrt
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_range
 from ..profiling import current_profile
 from ._profiling import Profiling, profile_phase, profile_reference, profile_run, profile_window
+from .events import ExperimentEvent
 from .logger import EventLogger
 from .protocol import Executor, ProgressExecutor, SearchResult, SearchSpace, TrialResult
 from .pruner import MedianPruner, pruning_epochs, resolve_pruner
+
+if TYPE_CHECKING:
+    from .expert_advisor import ExpertAdvisor
 
 GP_KERNELS = ("rbf", "matern12", "matern32", "matern52")
 DEFAULT_GP_KERNEL = "matern52"
@@ -33,7 +38,7 @@ class _SequentialSearch:
                  search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
                  seed: int = 0, logger: EventLogger | None = None,
                  profiling: Profiling = None, pruner: str | MedianPruner = "none",
-                 record_progress: bool = False):
+                 record_progress: bool = False, expert_advisor: ExpertAdvisor | None = None):
         # trial 数必须为正，避免得到没有任何结果的空报告。
         if n_trials is not None and n_trials < 1:
             raise ValueError("n_trials must be positive")
@@ -48,6 +53,7 @@ class _SequentialSearch:
         # 使用独立 Generator，不污染调用方的全局 NumPy 随机状态。
         self.rng = np.random.default_rng(self.seed)
         self.logger = logger or EventLogger()
+        self.expert_advisor = expert_advisor
         self.profiling = profiling
         self._profile_scoped = False
         self._profile_report: dict[str, Any] | None = None
@@ -67,10 +73,13 @@ class _SequentialSearch:
         self.logger.emit("observe", tid, **observation)
         return observation
 
+    @nvtx_annotate("automl/decide")
     def decide(self, trial_id: int | None = None) -> dict[str, Any]:
         """生成下一组配置并记录决策事件。"""
         tid = self._current_trial + 1 if trial_id is None else int(trial_id)
         config = self._next_config()
+        if self.expert_advisor is not None:
+            config = self.expert_advisor.choose(tid, config, self._is_unseen)
         self._seen_configs.add(self._config_key(config))
         self._current_config, self._current_trial = config, tid
         self.logger.emit("decide", tid, config=config)
@@ -188,14 +197,18 @@ class _SequentialSearch:
         self.logger.emit("execute", tid, config=config, result=result.to_dict())
         return result
 
+    @nvtx_annotate("automl/feedback")
     def feedback(self, config: Mapping[str, Any], result: TrialResult, trial_id: int | None = None) -> None:
         """保存本轮配置和结果，并发布反馈事件。"""
         tid = self._current_trial if trial_id is None else int(trial_id)
         record = {"trial_id": tid, "config": dict(config), "result": result.to_dict()}
         self.trials.append(record)
         self.logger.emit("feedback", tid, result=result.to_dict(), best_objective=self._best_value())
+        if self.expert_advisor is not None:
+            self.expert_advisor.after_trial(tid, result)
 
-    def run(self, *, should_stop: Callable[[], bool] | None = None) -> SearchResult:
+    def run(self, *, should_stop: Callable[[], bool] | None = None,
+            trigger: ExperimentEvent | None = None) -> SearchResult:
         """执行闭环，直到达到试验数上限或外部停止条件。
 
         本版本不并发调度，因此事件顺序与 trial 顺序完全一致，便于调试
@@ -204,8 +217,10 @@ class _SequentialSearch:
         if self.n_trials is None and should_stop is None:
             raise ValueError("unbounded trial count requires a stop condition")
         trial_ids = count() if self.n_trials is None else range(self.n_trials)
-        with self._profile_scope() as profile:
+        with self._profile_scope() as profile, nvtx_range("automl/search_loop"):
             self._profile_report = profile_reference(profile, completed=False) if profile is not None else None
+            if self.expert_advisor is not None:
+                self.expert_advisor.begin(trigger)
             if self.pruner is not None:
                 self.logger.emit("pruner_config", max_epochs=self._max_epochs, **self.pruner.to_dict())
             for trial_id in trial_ids:
@@ -224,7 +239,8 @@ class _SequentialSearch:
         best_result = TrialResult(**best["result"]) if best else None
         return SearchResult(self.trials, list(self.logger.events), best["config"] if best else None,
                             best_result, self.seed, profiling=self._profile_report,
-                            pruner=self.pruner.to_dict() if self.pruner is not None else None)
+                            pruner=self.pruner.to_dict() if self.pruner is not None else None,
+                            experts=self.expert_advisor.summary() if self.expert_advisor is not None else None)
 
     def _best_value(self) -> float | None:
         """读取当前成功 trial 中的最小目标值。"""
@@ -316,10 +332,12 @@ class BayesianOptimizationSearch(_SequentialSearch):
                  search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
                  seed: int = 0, logger: EventLogger | None = None,
                  profiling: Profiling = None, pruner: str | MedianPruner = "none",
-                 gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False):
+                 gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False,
+                 expert_advisor: ExpertAdvisor | None = None):
         _validate_gp_kernel(gp_kernel)
         super().__init__(executor, search_space, n_trials=n_trials, seed=seed,
-                         logger=logger, profiling=profiling, pruner=pruner, record_progress=record_progress)
+                         logger=logger, profiling=profiling, pruner=pruner, record_progress=record_progress,
+                         expert_advisor=expert_advisor)
         self.gp_kernel = gp_kernel
 
     def _encode(self, configs: list[dict[str, Any]]) -> np.ndarray:
@@ -403,7 +421,8 @@ def create_search(strategy: str, executor: Executor | Callable[[Mapping[str, Any
                   search_space: SearchSpace | None = None, *, n_trials: int | None = 8,
                   seed: int = 0, logger: EventLogger | None = None,
                   profiling: Profiling = None, pruner: str | MedianPruner = "none",
-                  gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False) -> _SequentialSearch:
+                  gp_kernel: str = DEFAULT_GP_KERNEL, record_progress: bool = False,
+                  expert_advisor: ExpertAdvisor | None = None) -> _SequentialSearch:
     """通过公开策略 ID 创建搜索器，共用同一个训练执行器接口。"""
     if strategy not in _SEARCHERS:
         raise ValueError(f"unknown search strategy {strategy!r}; choose from {', '.join(SEARCH_STRATEGIES)}")
@@ -411,7 +430,7 @@ def create_search(strategy: str, executor: Executor | Callable[[Mapping[str, Any
     kernel_options = {"gp_kernel": gp_kernel} if searcher is BayesianOptimizationSearch else {}
     return searcher(executor, search_space, n_trials=n_trials, seed=seed,
                     logger=logger, profiling=profiling, pruner=pruner,
-                    record_progress=record_progress, **kernel_options)
+                    record_progress=record_progress, expert_advisor=expert_advisor, **kernel_options)
 
 
 # 兼容更直观的调用命名；它们与核心实现完全相同。

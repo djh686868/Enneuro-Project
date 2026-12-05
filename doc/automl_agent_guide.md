@@ -32,6 +32,64 @@ $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
 python -m pip install -r requirements-cuda.txt
 ```
 
+## 用实验事件启动调参并启用 Critic
+
+三个 CUDA 入口都接受 `--experiment-status` 和 `--event-inbox`。前者定时检查外部训练任务的 JSON 快照，后者接收训练任务或监控端追加的 JSONL 消息。消息格式如下。
+
+```json
+{"event_id":"train-42-loss-high","source":"trainer","type":"threshold","object":{"experiment_id":"train-42"},"summary":"validation loss crossed the threshold","artifacts":{"log":"train-42.jsonl"}}
+```
+
+训练端可用 `eneuro.agent.publish_event(inbox_path, message)` 推送。快照可用 `status` 表示同一个事件类型，建议采用写临时文件后替换的方式更新。监听器按 `event_id` 去重，状态保留到本次监听结束。同一次状态变化同时上报到两个入口时使用同一个 ID。默认只有 `anomaly` 和 `threshold` 触发搜索，`--event-types` 可配置其他类型。执行器、数据路径和预算都来自启动命令，事件中的配置或文件引用用于追溯。每次触发会在 `--output` 下建立独立运行目录，并把触发消息写入报告。
+
+`--critic` 为每个候选写入 `training.jsonl`、`validation.json` 和已完成轮次的检查点。Critic 读取证据，核对评估协议、指标、训练损失及采样到的显存占用。完成初检的候选用同一配置复跑一次，目标值须符合预设容差，复跑计入搜索墙钟预算。`critic_history.jsonl` 记录通过、早停或失败及其原因。失败时，`rollback` 事件指向上一组通过验证的配置和检查点。每个新候选仍按自身配置独立训练。
+
+在已激活 EnNeuro CUDA Python 环境的 PowerShell 中运行以下脚本。`-Dataset` 可选 `mnist`、`car` 或 `donkeycar`，各数据路径也可通过参数覆盖。脚本验证同一事件从两个入口上报时只触发一次，以及候选复跑、检查点和独立测试均成功。
+
+```powershell
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_course_cuda.ps1'
+```
+
+## 让主循环读取专业 Agent 的反馈
+
+CPU 和 CUDA 调参入口都接受 `--expert-report EXPERT=PATH`。每个专家配置一份本地产物。直接启动时读取已配置的专家，有外部触发时按事件来源、摘要和产物名称匹配专家。候选失败、超时或带原因早停后，主循环可重新查询相关专家。发生读取错误时，报告记录原因，搜索按当前策略继续。
+
+| 专家参数 | 读取的产物 | 主流程对反馈的处理 |
+| --- | --- | --- |
+| `gpu_monitor` | Profiling 的 JSON 摘要或 `.samples.jsonl` | 记录耗时最高的训练阶段。设备编号与名称都匹配且读取到的显存占用达到 90% 时，优先为一个后续候选选用搜索空间内更小的 batch size。 |
+| `operator_optimization` | M1-09 三方算子 benchmark CSV | 比较正确且后端可核验的同形状用例。有一致的 GPU 后端结果时，生成后续后端对照建议。 |
+| `ps_training` | PS 的 `results.csv` 或实验目录，附可选 loss 曲线 | 比较相同负载下的吞吐、通信占比及收敛情况，为后续带相同条件的 PS 实验提供 Worker 数建议。 |
+| `transfer_learning` | 同一协议、同种子的预训练与从零训练验证结果 JSON | 根据配对验证结果生成后续初始化建议。 |
+| `benchmark` | `report.json`、`evaluation.json` 或 Pruner `comparison.json` | 评估协议一致且候选仍在搜索空间内时，优先复验已完成的内层验证配置。当前结果由重新训练取得。 |
+
+`events.jsonl` 的 `expert_call` 记录专家开始读取的时机和原因，`expert_feedback` 记录证据来源与反馈，`expert_applied` 记录候选变更。运行报告的 `experts.follow_up_experiments` 保存后续实验建议。算子后端、PS Worker 数和初始化方式属于后续对照实验的条件。
+
+课堂演示可以用下面的脚本在终端实时看调用、反馈和建议采用过程。脚本用模拟试验触发实际的专家分派和报告读取，在 CPU 环境即可运行。
+
+```powershell
+python -u 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\demo_agent_experts_live.py'
+```
+
+迁移学习报告示例。`direction` 使用 `maximize` 或 `minimize`，`weights` 可选，用于记录权重标识。
+
+```json
+{
+  "protocol": {"dataset": "mnist", "model": "LeNet", "split": "fixed-val-v1", "epochs": 3,
+               "validation_metric": "accuracy", "direction": "maximize"},
+  "runs": [
+    {"initialization": "scratch", "seed": 42, "validation_value": 0.75},
+    {"initialization": "pretrained", "seed": 42, "validation_value": 0.79, "weights": "baseline-v1"}
+  ]
+}
+```
+
+这个 PowerShell 脚本先生成 MNIST 对照，再运行一次带五个专家的调参。省略 `-MnistData` 使用合成 MNIST 形状数据，省略 `-TransferReport` 使用配对格式示例。其他专家默认读取仓库已有实验产物。
+
+```powershell
+& 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\.worktrees\automl-basic-agent\tests\run_agent_experts.ps1' `
+    -MnistData 'D:\Undergraduate\WZH\EnNeuro\tmp\Enneuro-Project\code\tests\testdata\MNIST_data\mnist.pkl'
+```
+
 ## 选择贝叶斯优化的 GP 核
 
 设置 `--strategy beyesian` 启用贝叶斯优化。默认核是 Matérn-5/2（`matern52`），也可以通过 `--gp-kernel` 选择 `matern12`、`matern32` 或 `rbf`。核选项适用于各 CPU 和 CUDA 训练入口。搜索先收集 5 个成功试验，最早从第 6 次试验开始根据 GP 选择超参数。
@@ -153,12 +211,35 @@ python demos/automl_car_agent.py --data-dir $car --device cpu --strategy local `
   --output artifacts/car_cpu_local
 ```
 
-CUDA 入口用 ResNet18 同时预测四项驾驶标签，以标准化验证 MSE 选参。
+ResNet18 入口默认从三路图像学习转向、油门、刹车和速度，用中心摄像头的验证转向 MSE 选参。外层测试也用中心图像，并报告各目标的误差和始终预测零转向的 MSE。用 `--selection normalized-mse` 可以复跑以三路图像和四项标准化验证 MSE 选参的旧协议。
+
+`--augment` 在搜索和重训时随机水平翻转、平移和调整亮度。翻转反转原始转向角，平移按位移方向修正转向角，调整后再应用训练集的标准化。验证和测试图像沿用常规预处理。`--turn-weight 3 --turn-threshold 0.10` 对绝对转向值至少为 0.10 的中心样本赋予 3 倍权重。`--refit-validate-every 5` 每 5 轮比较内层验证分数并保存最佳检查点，最终用保存的权重评估外层留出集。此模式重训期间保留内层验证集。省略此选项时使用完整开发集重训并保存最后一轮。
 
 ```powershell
-python -u demos/automl_car_cuda.py --data-dir $car --strategy evolutionary `
-  --trials 12 --budget-minutes 120 --epochs 1 --refit-epochs 1 `
-  --output artifacts/car_cuda_evolutionary
+$car = 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data'
+$run = Join-Path ([IO.Path]::GetTempPath()) "enneuro-car-$([guid]::NewGuid())"
+$env:CUPY_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) 'enneuro-cupy-cache'
+$env:CUDA_VISIBLE_DEVICES = '-1'
+python -X utf8 -u demos/automl_car_cuda.py --data-dir $car --device cpu `
+  --trials 1 --epochs 1 --refit-epochs 2 --refit-validate-every 1 --max-samples 36 --batch-sizes 4 `
+  --lr-min 3e-5 --lr-max 6e-5 --optimizers adam --augment --turn-weight 3 --budget-minutes 3 `
+  --log-file (Join-Path $run 'training.log') --output (Join-Path $run 'results')
+Get-Content (Join-Path $run 'training.log') -Tail 10
+```
+
+正式训练用 `--device cuda`，去掉 `--max-samples`，并使用新输出目录。如果当前 PowerShell 会话隐藏了 GPU，先执行 `Remove-Item Env:CUDA_VISIBLE_DEVICES`。训练日志包含数据划分、选参指标、逐批进度、训练损失和测试分数。
+
+Ubuntu 定时任务每 30 分钟调用 `demos/launch_car_automl_when_idle.py` 检查 GPU-0 和 GPU-2，执行时间为每小时第 00 和 30 分钟。发现可用卡后等 2 秒，对同一张卡复核一次。两次读数均需满足显存已用量最多 1,024 MiB、空余至少 8,192 MiB、利用率不高于 5%。`--check-only` 执行本轮检查并显示读数。成功完成一次训练后，同一任务输出目录会跳过后续训练。当前部署的 cron 日志位于 `artifacts/automl_car_scheduled/watcher.log`，单次训练日志与模型分别位于 `run-*/training.log` 和 `run-*/results/`。
+
+宿主机上的任务使用 CUDA 13.0 的 `CUDA_PATH` 和 `LD_LIBRARY_PATH`，从 `crontab -l` 可查看实际路径和参数。当前使用 Matérn-5/2 贝叶斯搜索和中位数剪枝，搜索预算 480 分钟，每组 8 轮，最多 24 组。学习率在 `3e-5` 到 `2e-3` 间按对数采样，批大小为 16 或 32，优化器为 Adam、MomentumSGD 或 SGD。重训运行 100 轮，每 5 轮验证并保留分数最好的检查点。
+
+把 `best_checkpoint.bin` 和 `best_checkpoint.config.json` 放到 Windows 的同一目录。配置记录模型类型、输出顺序、输入尺寸和反标准化统计量。下面的命令从仓库根目录在 RTX 4060 上推理一帧，填写复制后的模型路径和实际的中心摄像头 JPEG 路径。
+
+```powershell
+$checkpoint = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\artifacts\car_demo\best_checkpoint.bin'
+$image = Get-ChildItem 'D:\Undergraduate\WZH\EnNeuro\car_behavioral_cloning_data\IMG' -Filter 'center*.jpg' |
+    Select-Object -First 1 -ExpandProperty FullName
+python -X utf8 demos/drive_car_simulator.py $checkpoint --device cuda --check-image $image
 ```
 
 ## 历史 DonkeyCar 转向数据
@@ -166,7 +247,7 @@ python -u demos/automl_car_cuda.py --data-dir $car --strategy evolutionary `
 将历史数据的 JPEG 放在同一个目录中，文件名用 `数字ID_转向角.jpg`，例如 `42_-0.15.jpg`。至少需要三个不同的有效 ID。训练、验证和测试按 ID 顺序划分，相同 ID 的图像进入同一分区。启动脚本训练单输出 ResNet18，并用验证转向 MSE 选参。
 
 ```powershell
-$donkey = '../../tests/test_donkey/data'
+$donkey = 'D:\Undergraduate\WZH\EnNeuro\Enneuro-Project\tests\test_donkey\data'
 python demos/prepare_automl_data.py donkeycar --data-dir $donkey
 python -u demos/automl_donkeycar_cuda.py --data-dir $donkey --strategy local `
   --trials 8 --budget-minutes 120 --epochs 1 --refit-epochs 1 `

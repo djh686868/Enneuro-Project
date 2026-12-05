@@ -8,11 +8,12 @@ import time
 
 import numpy as np
 
+from .._nvtx import nvtx_annotate, nvtx_enabled, nvtx_range
 from ..train.trainer import Trainer
 from .monitor import Monitor
 from .protocol import recv_message, send_message
 from .state import install_gradients, load_state, named_state
-from .worker import gradient_steps
+from .worker import gradient_steps, run_with_nvtx
 
 
 def _receive_into(sock, chunk):
@@ -24,6 +25,7 @@ def _receive_into(sock, chunk):
         remaining = remaining[size:]
 
 
+@nvtx_annotate("distributed/ring_allreduce")
 def _allreduce(values, rank, world_size, incoming, outgoing, sender):
     """Sum a contiguous vector in-place. Every rank owns the full sum on return."""
     chunks = np.array_split(values, world_size)
@@ -75,6 +77,7 @@ class GradientBuffer:
         return self.views
 
 
+@nvtx_annotate("distributed/ring_broadcast")
 def _broadcast(rank, world_size, model, dataset, incoming, outgoing, monitor):
     """Pass rank zero's initial parameters once around the ring before optimization."""
     tick = time.perf_counter_ns()
@@ -91,6 +94,7 @@ def _broadcast(rank, world_size, model, dataset, incoming, outgoing, monitor):
     monitor.log('broadcast', tick, bytes_sent=sent, bytes_received=received)
 
 
+@nvtx_annotate("distributed/ring_worker")
 def _run_rank(rank, model_factory, dataset_factory, loss_fn, optimizer_factory, config,
               incoming, outgoing, report):
     with report, ExitStack() as resources:
@@ -120,16 +124,18 @@ def _run_rank(rank, model_factory, dataset_factory, loss_fn, optimizer_factory, 
             next_report = time.monotonic() + interval
             for step, start, count, gradients in gradient_steps(rank, trainer, dataset, config, monitor):
                 tick = time.perf_counter_ns()
-                buffer.pack(gradients, count)
+                with nvtx_range("distributed/ring_pack_gradients"):
+                    buffer.pack(gradients, count)
                 sent, received = _allreduce(buffer.values, rank, config.world_size, incoming,
                                             outgoing, sender)
                 averaged = buffer.mean()
                 monitor.log('allreduce', tick, step=step, bytes_sent=sent, bytes_received=received)
-                install_gradients(model, averaged)
-                optimizer.step()
-                model.cleargrads()
-                for parameter, initial in frozen:
-                    parameter.data[...] = initial
+                with nvtx_range("distributed/ring_update"):
+                    install_gradients(model, averaged)
+                    optimizer.step()
+                    model.cleargrads()
+                    for parameter, initial in frozen:
+                        parameter.data[...] = initial
                 version += 1
                 monitor.log('step', start, step=step, model_version=version)
                 if time.monotonic() >= next_report:
@@ -167,6 +173,7 @@ def _make_links(config, resources):
 def launch_ring(context, model_factory, dataset_factory, loss_fn, optimizer_factory, config):
     workers = []
     reports = {}
+    nvtx = nvtx_enabled()
     try:
         with ExitStack() as resources:
             # Closing parent copies after spawn lets a failed peer signal EOF immediately.
@@ -178,8 +185,8 @@ def launch_ring(context, model_factory, dataset_factory, loss_fn, optimizer_fact
                     reports[reader] = rank
                     with writer:
                         process = context.Process(
-                            target=_run_rank, name=f'RingWorker-{rank}',
-                            args=(rank, model_factory, dataset_factory, loss_fn, optimizer_factory,
+                            target=run_with_nvtx, name=f'RingWorker-{rank}',
+                            args=(_run_rank, nvtx, rank, model_factory, dataset_factory, loss_fn, optimizer_factory,
                                   config, incoming[rank], outgoing[rank], writer))
                         process.start()
                         workers.append(process)

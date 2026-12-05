@@ -6,6 +6,7 @@ from functools import cached_property
 from math import isfinite
 from pathlib import Path
 
+from .._nvtx import nvtx_annotate
 from .car_executor import CarBehavioralCloningExecutor
 
 
@@ -23,6 +24,7 @@ class DonkeyCarSteeringExecutor(CarBehavioralCloningExecutor):
         self.target_names = ("steering",)
 
     @cached_property
+    @nvtx_annotate("automl/read_vehicle_manifest")
     def _splits(self):
         # 历史数据把标签放在文件名末尾。保留原值，仅在加载 minibatch 时解码图像。
         if not self.data_dir.is_dir():

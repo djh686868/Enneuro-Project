@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .._nvtx import nvtx_range
 from ..profiling import ProfileConfig, ProfileSession, current_profile
 
 Profiling = ProfileConfig | Mapping[str, Any] | bool | None
@@ -58,10 +59,18 @@ def profile_window(profile: ProfileSession, start_offset_ns: int | None) -> dict
     }
 
 
+def profile_span(profile: ProfileSession | None, phase: str, *, cuda: bool = False):
+    """Keep the same phase ranges when running with only NVTX enabled."""
+    if profile is None:
+        return nvtx_range(phase)
+    return profile.span(phase, cuda=cuda)
+
+
 @contextmanager
 def profile_phase(profile: ProfileSession | None, phase: str, **metadata: Any):
     if profile is None:
-        yield
+        with nvtx_range(phase):
+            yield
         return
     profile.mark(f"{phase}.start", **metadata)
     try:

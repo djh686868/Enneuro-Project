@@ -18,6 +18,7 @@ import numpy as np
 from typing import Dict, Optional, List
 from scipy.ndimage import zoom
 
+from .._nvtx import nvtx_annotate
 from ..base import Tensor
 from ..nn.module import Module, Layer
 from ..base import functions as F
@@ -165,6 +166,7 @@ class GuidedBackpropagation:
                     new_grad_outputs.append(None)
             grad_outputs = tuple(new_grad_outputs)
 
+    @nvtx_annotate("explain/guided_backprop")
     def generate(
         self,
         input_tensor: Tensor,
@@ -327,6 +329,7 @@ class GuidedGradCAM:
         self.gradcam = GradCAM(model, target_layer)
         self.guided_bp = GuidedBackpropagation(model)
 
+    @nvtx_annotate("explain/guided_gradcam")
     def generate(
         self,
         input_tensor: Tensor,

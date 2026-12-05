@@ -7,12 +7,12 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any, Mapping
 
 import numpy as np
 
 from ..profiling import current_profile
+from ._profiling import profile_span
 from .protocol import TrialResult
 
 
@@ -173,7 +173,7 @@ class MNISTExecutor:
         profile = current_profile()
         # 对同一个训练子集，所有配置在每个 epoch 使用相同的样本排列。
         for _ in range(max(1, self.epochs)):
-            with profile.span("train") if profile is not None else nullcontext():
+            with profile_span(profile, "train"):
                 order = rng.permutation(len(x_train))
                 for start in range(0, len(order), batch_size):
                     idx = order[start:start + batch_size]
@@ -197,7 +197,7 @@ class MNISTExecutor:
             if profile is not None:
                 profile.count("train_samples", len(x_train))
         # 评分样本从未进入这个模型的参数更新。调用方负责选择内层或外层数据。
-        with profile.span(evaluation_phase) if profile is not None else nullcontext():
+        with profile_span(profile, evaluation_phase):
             logits = x_eval @ weights + bias
             if not np.isfinite(logits).all():
                 raise ValueError("MNIST scores must be finite")

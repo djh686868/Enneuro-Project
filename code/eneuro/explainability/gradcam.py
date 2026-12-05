@@ -12,6 +12,7 @@ https://arxiv.org/abs/1610.02391
 import numpy as np
 from typing import Dict, Optional, List
 
+from .._nvtx import nvtx_annotate
 from ..base import Tensor
 from ..nn.module import Module, Layer
 from ..base import functions as F
@@ -96,6 +97,7 @@ class GradCAM:
             self._gradient_handle = None
             self._gradient_storage = None
 
+    @nvtx_annotate("explain/gradcam")
     def generate(
         self,
         input_tensor: Tensor,

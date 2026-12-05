@@ -13,6 +13,7 @@ from functools import total_ordering
 import os
 from eneuro.base import functions as f
 from eneuro.global_config import VISUAL_CONFIG
+from .._nvtx import nvtx_annotate, nvtx_range
 import cv2
 
 def get_array_module(arr):
@@ -73,7 +74,8 @@ class Tensor(StateDict):
             if isinstance(data, np.ndarray):
                 self._data = data
             elif has_cupy and isinstance(data, cp.ndarray):
-                self._data = cp.asnumpy(data)
+                with nvtx_range("cuda/copy/D2H"):
+                    self._data = cp.asnumpy(data)
             else:
                 self._data = np.array(data)
         elif device == 'cuda' or device == 'gpu':
@@ -82,9 +84,11 @@ class Tensor(StateDict):
             if isinstance(data, cp.ndarray):
                 self._data = data
             elif isinstance(data, np.ndarray):
-                self._data = cp.asarray(data)
+                with nvtx_range("cuda/copy/H2D"):
+                    self._data = cp.asarray(data)
             else:
-                self._data = cp.array(data)
+                with nvtx_range("cuda/copy/H2D"):
+                    self._data = cp.array(data)
         else:
             raise ValueError(f"Unknown device: {device}")
         # self.data = data
@@ -103,9 +107,11 @@ class Tensor(StateDict):
         if value is None:
             self._data = None
         elif self.device == 'cuda' and isinstance(value, np.ndarray):
-            self._data = cp.asarray(value)
+            with nvtx_range("cuda/copy/H2D"):
+                self._data = cp.asarray(value)
         elif self.device == 'cpu' and has_cupy and isinstance(value, cp.ndarray):
-            self._data = cp.asnumpy(value)
+            with nvtx_range("cuda/copy/D2H"):
+                self._data = cp.asnumpy(value)
         else:
             self._data = value
 
@@ -161,8 +167,7 @@ class Tensor(StateDict):
             raise ValueError(f"Cannot convert tensor '{self.name}' with dtype 'object' to CUDA. Data: {self._data}")
         if device == 'cpu':
             if has_cupy and isinstance(self._data, cp.ndarray):
-                self = Tensor(cp.asnumpy(self._data), requires_grad=self.requires_grad, name=self.name, device=device)
-                return self
+                return Tensor(self._data, requires_grad=self.requires_grad, name=self.name, device=device)
             elif isinstance(self._data, np.ndarray):
                 return self
             else:
@@ -173,12 +178,8 @@ class Tensor(StateDict):
                 raise RuntimeError("Cupy is not installed. Please install it to use CUDA devices.")
             if isinstance(self._data, cp.ndarray):
                 return self
-            elif isinstance(self._data, np.ndarray):
-                self = Tensor(cp.asarray(self._data), requires_grad=self.requires_grad, name=self.name, device=device)
-                return self
             else:
-                self = Tensor(cp.array(self._data), requires_grad=self.requires_grad, name=self.name, device=device)
-                return self
+                return Tensor(self._data, requires_grad=self.requires_grad, name=self.name, device=device)
 
 
 
@@ -205,6 +206,7 @@ class Tensor(StateDict):
         from .functions import Mean
         return Mean(axis, keepdims)(self)
 
+    @nvtx_annotate("autograd/backward")
     def backward(self, retain_grad=False, create_graph=False):
         if self.grad is None:
             if self.device == 'cpu':
@@ -230,7 +232,8 @@ class Tensor(StateDict):
             gys = [output().grad for output in f.outputs]  # output is weakref
 
             with Config.using_config('enable_backprop', create_graph):
-                gxs = f.backward(*gys)
+                with nvtx_range("autograd/backward", type(f)):
+                    gxs = f.backward(*gys)
                 if not isinstance(gxs, tuple):
                     gxs = (gxs,)
 
@@ -358,7 +361,8 @@ class Function:
     def __call__(self, *inputs):
         inputs = [as_Tensor(x) for x in inputs]#判断or转化类型
         xs = [x.data for x in inputs]
-        ys = self.forward(*xs)
+        with nvtx_range("autograd/forward", type(self)):
+            ys = self.forward(*xs)
         if not isinstance(ys, tuple):
             ys = (ys,)
         outputs = [as_Tensor(y) for y in ys]

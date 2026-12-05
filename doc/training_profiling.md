@@ -26,9 +26,9 @@ print(trainer.profile_path)
 print(trainer.profile_report["metrics"])
 ```
 
-`profiling` 接受 `True`、`False`、`ProfileConfig` 或配置字典。省略时继承当前进程中外层的 `ProfileSession`，普通调用默认关闭。显式传入 `False` 可关闭本次调用的插桩。去掉 `output_dir` 时，可从 Python 读取内存报告。
+`profiling` 接受 `True`、`False`、`ProfileConfig` 或配置字典。省略时继承当前进程中外层的 `ProfileSession`，普通调用默认关闭。显式传入 `False` 可关闭本次调用的统计会话。去掉 `output_dir` 时，可从 Python 读取内存报告。
 
-Trainer 自动统计训练、验证、样本数和样本吞吐。阶段计时每隔 `batch_every` 个批次记录一次，从各轮的首批开始，覆盖 DataLoader 等待、输入转移、前向、损失、反向和优化器更新。`batch_every=0` 可关闭批次插桩。`system_metrics=False` 可单独关闭后台系统采样，`gpu=False` 可关闭 GPU 资源采样。
+Trainer 自动统计训练、验证、样本数和样本吞吐。阶段计时每隔 `batch_every` 个批次记录一次，从各轮的首批开始，覆盖 DataLoader 等待、输入转移、前向、损失、反向和优化器更新。`batch_every=0` 可关闭报告中的批次统计。开启 NVTX 后，时间线仍会按批次标记这些阶段。`system_metrics=False` 可单独关闭后台系统采样，`gpu=False` 可关闭 GPU 资源采样。
 
 自定义训练循环可用相同配置标记业务阶段并复用已有计数器。
 
@@ -116,7 +116,64 @@ SDK、工具声明和传输文档见 [MCP Python SDK](https://py.sdk.modelcontex
 
 ## Nsight Systems 与 Compute
 
-给训练脚本开启 `nvtx=True` 后，可用以下方式生成和运行 CLI 参数。
+### 验证训练与推理时间线
+
+在仓库根目录和可运行 EnNeuro CUDA 的 Python 环境中执行。脚本自动定位 `nsys`，通过 EnNeuro 的 DataLoader、Trainer、Evaluator 和模型前向运行小型卷积网络，检查 SQLite 报告中的阶段标记、实际 GPU kernel 与双向拷贝。默认输出到 `tmp/nsight-nvtx/`。用 `--backend rawmodule` 可进一步核对自研 ReLU 的 NVTX 标记和 GPU kernel。
+
+```powershell
+python code/profile_nvtx.py
+python code/profile_nvtx.py --backend rawmodule --workers 2
+```
+
+独立安装的 `nvtx` 将标记放在 `eneuro` domain。CuPy 提供 NVTX 时也可直接使用，标记出现在默认 domain。框架默认关闭 NVTX。在启动 Python 前设置 `ENEURO_NVTX=1` 可为整个进程打开标记，无需开启后台指标采样、CUDA Event 计时或 JSON 报告。`ProfileConfig(nvtx=True)` 可在现有统计会话中打开标记，`batch_every` 仍控制统计报告的批次采样频率。
+
+### 采集真实车辆工作负载
+
+两个示例都限制为一次候选试验和两轮最终重训。可查看第二轮重训以减少 CUDA 模块首次加载的影响。Car Behavioral Cloning 的 `--data-dir` 指向包含 `driving_log.csv` 和 `IMG` 的目录。DonkeyCar 的 `--data-dir` 指向包含 `id_angle.jpg` 的目录。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path code).Path
+$env:ENEURO_NVTX = "1"
+$nsys = python -c "from eneuro.profiling.nsight import discover_nsight; print(discover_nsight()['nsys'] or 'nsys')"
+New-Item -ItemType Directory -Path tmp/nsight-nvtx -Force | Out-Null
+$traceStamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+
+& $nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --output="tmp/nsight-nvtx/car_$traceStamp" python demos/automl_car_cuda.py --data-dir 'D:/Undergraduate/WZH/EnNeuro/car_behavioral_cloning_data/data_merged' --cameras center --max-samples 128 --trials 1 --epochs 1 --refit-epochs 2 --output "tmp/nsight-nvtx/car_run_$traceStamp"
+
+& $nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --output="tmp/nsight-nvtx/donkey_$traceStamp" python demos/automl_donkeycar_cuda.py --data-dir 'D:/Undergraduate/WZH/EnNeuro/Enneuro-Project/tests/test_donkey/data' --max-samples 128 --trials 1 --epochs 1 --refit-epochs 2 --output "tmp/nsight-nvtx/donkey_run_$traceStamp"
+```
+
+### 判断 GPU 是否仍有优化空间
+
+打开 `.nsys-rep`，选取预热和卷积算法选择之后的连续批次，展开 CPU 线程中的 NVTX、CUDA API 和 GPU stream 行。对比时保持模型、样本数与验证口径一致，记录吞吐、每批耗时和 GPU 活动。
+
+| 时间线表现 | 可以沿哪些标记追踪 |
+| --- | --- |
+| 相邻批次间反复出现 GPU 空档 | 查看 `data_wait` 和 DataLoader 线程的 `data/read_batch`、`data/collate`，检查读入和组批是否赶上训练。 |
+| 拷贝和同步占据大量关键路径 | 对照 `transfer`、`cuda/copy/H2D`、`cuda/copy/D2H`、CUDA API 中的同步调用与 GPU 拷贝行，检查计算与传输是否重叠，以及 Host 读取结果是否导致等待。 |
+| GPU 上密集出现短 kernel，间隙跟随 CPU 提交 | 查看 `forward`、`backward`、`optimizer`、算子范围与 CUDA API，量化每批 kernel 数和发射间隔。对比不同批大小或算子实现时确认吞吐是否提高。 |
+| kernel 持续占据时间线但吞吐提升有限 | 在 Nsight Systems 的 GPU Metrics 查看 SM Active、SM Occupancy 和 DRAM 吞吐等可用指标，用 Nsight Compute 检查代表性 kernel 的 occupancy、带宽或计算瓶颈。 |
+
+NVTX 表示主机线程作用域，GPU 实际时长取自 CUDA stream。验证脚本输出最后一个 `train` 主机范围内的 kernel 活动时间比例，先截取窗口内的 GPU kernel 区间，再合并跨流重叠。该比例描述时间线覆盖，SM 活跃程度、warp 占用及拷贝引擎活动分别使用对应指标。使用默认的两轮执行可跳过首轮启动开销；实测仍应检查所选窗口内是否有 JIT、内存池扩容或数据缓存预热。
+
+GPU 硬件计数器的可用设备可用 `& $nsys profile --gpu-metrics-devices=help` 查询。支持且具备权限时，采集命令可加 `--gpu-metrics-devices=0`。所需权限与指标含义见 [Nsight Systems 指南](https://docs.nvidia.com/nsight-systems/UserGuide/#gpu-metrics)。
+
+### NVTX 代码位置
+
+| 范围 | 源码 |
+| --- | --- |
+| 标记开关、后端和采集会话 | [标记实现](../code/eneuro/_nvtx.py)、[会话](../code/eneuro/profiling/session.py)、[Nsight 接口](../code/eneuro/profiling/nsight.py) |
+| 数据读取、预取、训练和评估 | [DataLoader](../code/eneuro/data/dataloader.py)、[Trainer 和 Evaluator](../code/eneuro/train/trainer.py) |
+| 模型层、自动微分和优化器 | [Layer](../code/eneuro/nn/module.py)、[Tensor 和 Function](../code/eneuro/base/core.py)、[优化器](../code/eneuro/nn/optim.py) |
+| CUDA 算子、内核提交、内存与同步 | [算子](../code/eneuro/base/functions.py)、[CUDA 派发](../code/eneuro/base/cuda/dispatch.py)、[原生算子接口](../code/eneuro/utils/cuda_ops.py)、[显存分配器](../code/eneuro/utils/dev_memory.py) |
+| AutoML 试验和重训 | [试验阶段](../code/eneuro/agent/_profiling.py)、[搜索](../code/eneuro/agent/search.py)、[CPU 执行器](../code/eneuro/agent/executors.py)、[CUDA MNIST](../code/eneuro/agent/mnist_cuda_executor.py)、[Car Behavioral Cloning](../code/eneuro/agent/car_executor.py)、[DonkeyCar](../code/eneuro/agent/donkeycar_executor.py) |
+| 分布式进程和通信 | [启动器](../code/eneuro/distributed/launcher.py)、[Worker](../code/eneuro/distributed/worker.py)、[Ring](../code/eneuro/distributed/ring.py)、[PS 服务端](../code/eneuro/distributed/server.py)、[PS 客户端](../code/eneuro/distributed/client.py) |
+| 计算图、服务和可解释性入口 | [图优化](../code/eneuro/ao/graphoptimizer.py)、[图执行](../code/eneuro/ao/executor.py)、[推理服务](../code/serving/predictor.py)、[Web 训练任务](../code/web_server/services/task_manager.py)、[GradCAM](../code/eneuro/explainability/gradcam.py)、[Guided Backprop](../code/eneuro/explainability/guided_backprop.py) |
+| 回归验证 | [Nsight 验证脚本](../code/profile_nvtx.py)、[NVTX 回归测试](../code/tests/test_training_nsight.py) |
+
+### Python CLI 接口
+
+Python 脚本可用相同的命令生成接口启动采集和导出统计。
 
 ```python
 import subprocess

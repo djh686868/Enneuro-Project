@@ -1,6 +1,7 @@
 # executor.py
 import numpy as np
 from typing import List, Union, Dict, Any, Optional
+from .._nvtx import nvtx_annotate
 from ..base.core import Tensor, Function
 from ..base.parameter import Parameter
 from .graph import Graph, Node, NodeType
@@ -153,6 +154,7 @@ class GraphExecutor(StateDict):
             if 'name' in param_data:
                 param.name = param_data['name']
 
+    @nvtx_annotate("graph/execute")
     def forward(self, *inputs: Tensor) -> Union[Tensor, List[Tensor]]:
         """
         执行优化图的前向传播
